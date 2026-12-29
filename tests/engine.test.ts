@@ -612,3 +612,14 @@ describe('review: schedule', () => {
     }
   });
 });
+
+describe('first week', () => {
+  it('does not go back to full distance right after a shortened first ride', () => {
+    const r = empty();
+    const p = { ...rider, sports: ['cycling' as Sport], experience: 'some' as const };
+    const [first] = weekPlan(p, r, '2026-12-29', '2026-12-29');
+    r.results[first.id] = { status: 'done', sport: 'cycling', date: first.date, minutes: 35, miles: 6.5 };
+    const next = weekPlan(p, r, '2026-12-30', '2026-12-30').find((s) => s.status === 'planned')!;
+    expect(next.miles).toBeLessThanOrEqual(7);
+  });
+});

@@ -342,6 +342,11 @@ export function weekPlan(p: Profile, records: Records, date: string, today: stri
     let r = ready.get(s.sport);
     if (!r) {
       r = readiness(p, records, s.sport, monday, today);
+      if (r.limit === undefined && s.sport === 'cycling') {
+        // In the first week there is no earlier work to go by, so a short first ride limits the next one.
+        const ridden = Object.values(records.results).filter((x) => x.sport === 'cycling' && x.status === 'done' && x.miles && x.date >= monday && x.date <= sunday);
+        if (ridden.length) r = { ...r, limit: growMiles(snapHalf(Math.max(...ridden.map((x) => x.miles!)))) };
+      }
       ready.set(s.sport, r);
     }
     const session = buildSession(p, {

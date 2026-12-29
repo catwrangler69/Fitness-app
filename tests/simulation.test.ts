@@ -5,18 +5,20 @@ import { addDays, weekStart } from '../src/engine/dates';
 import { dayView } from '../src/engine/day';
 import { remaining, suggestMeals, total } from '../src/engine/food';
 import { weekPlan } from '../src/engine/schedule';
+import { RUN_STAGES } from '../src/engine/training';
 import { currentWeight, initialState, parseSaved, reducer, type Action, type AppState } from '../src/store/state';
 import { makePerson, random } from './sim/people';
 
 /** 100 varied people use the app every day for 12 weeks. Checks are written against the plan's rules, not the engine's own constants. */
-const PEOPLE = 100;
+const PEOPLE = Number(process.env.SIM_PEOPLE ?? 100);
+const FIRST = Number(process.env.SIM_FIRST ?? 0);
 const DAYS = 84;
 
 it('100 simulated people can use the app for 12 weeks without breaking a rule', () => {
   const problems: string[] = [];
   const count = { days: 0, meals: 0, workouts: 0, skipped: 0, moved: 0, pain: 0, paused: 0 };
 
-  for (let id = 0; id < PEOPLE; id++) {
+  for (let id = FIRST; id < FIRST + PEOPLE; id++) {
     const person = makePerson(id, addDays('2026-12-28', id % 7));
     const r = random(id + 5000);
     const start = person.profile.startDate;
@@ -24,6 +26,7 @@ it('100 simulated people can use the app for 12 weeks without breaking a rule', 
     const act = (a: Action) => { s = reducer(s, a); };
     act({ type: 'saveProfile', profile: person.profile, today: start, injury: null });
     let bestRide = 0;
+    let bestRun = 0;
 
     for (let d = 0; d < DAYS; d++) {
       const today = addDays(start, d);
@@ -66,7 +69,9 @@ it('100 simulated people can use the app for 12 weeks without breaking a rule', 
       // Do, move, skip or forget today's workout.
       if (open) {
         if (!open.minutes || !open.steps.length || JSON.stringify(open).includes('NaN')) bad('empty workout');
-        if (open.miles !== undefined && bestRide && open.miles > bestRide * 1.1 + 0.01 && open.miles > (p.experience === 'new' ? 10 : 14)) bad(`ride jumped from ${bestRide} to ${open.miles} miles`);
+        if (open.miles !== undefined && bestRide && open.miles > Math.max(bestRide * 1.1, bestRide + 0.5) + 0.01) bad(`ride jumped from ${bestRide} to ${open.miles} miles`);
+        const running = open.stage === undefined ? 0 : RUN_STAGES[open.stage].runs.reduce((a, b) => a + b, 0);
+        if (bestRun && running > Math.max(bestRun * 1.1, bestRun + 1) + 0.01) bad(`run jumped from ${bestRun} to ${running} minutes of running`);
         if (r.chance(person.adherence)) {
           const minutes = Math.max(5, Math.round(open.minutes * (0.85 + r.next() * 0.3)));
           act({
@@ -79,6 +84,7 @@ it('100 simulated people can use the app for 12 weeks without breaking a rule', 
             },
           });
           bestRide = Math.max(bestRide, open.miles ?? 0);
+          bestRun = Math.max(bestRun, running);
           count.workouts++;
           const after = dayView(p, kg, s, today);
           if (after.session?.status !== 'done') bad('finished workout does not show as done');
