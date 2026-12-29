@@ -9,7 +9,7 @@ import { colors } from '../../ui/theme';
 export default function Eat() {
   const { dispatch, today, profile, entries, targets, left } = useDay();
   const ideas = suggestMeals(MEAL_IDEAS, left, profile.diet, profile.allergies);
-  const macros = (m: { protein: number; carbs: number; fat: number }) => `P ${m.protein} g · C ${m.carbs} g · F ${m.fat} g`;
+  const macros = (m: { protein: number; carbs: number; fat: number }) => `P\u00A0${m.protein}\u00A0g · C\u00A0${m.carbs}\u00A0g · F\u00A0${m.fat}\u00A0g`;
 
   return (
     <Screen>
@@ -38,7 +38,7 @@ export default function Eat() {
             <T weight="semi">{e.name}</T>
             <T size={12} tone="muted">{e.servings} × {e.serving} · {macros({ protein: Math.round(e.protein * e.servings), carbs: Math.round(e.carbs * e.servings), fat: Math.round(e.fat * e.servings) })}</T>
           </View>
-          <T weight="bold">{Math.round(e.kcal * e.servings)}</T>
+          <T weight="bold">{Math.round(e.kcal * e.servings).toLocaleString('en-US')}</T>
           <Button kind="link" label="Remove" accessibilityLabel={`Remove ${e.name}`} onPress={() => dispatch({ type: 'removeFood', id: e.id })} />
         </Card>
       ))}

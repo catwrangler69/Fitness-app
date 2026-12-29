@@ -1,8 +1,10 @@
 import { router } from 'expo-router';
+import { StatusBar } from 'expo-status-bar';
 import { useState } from 'react';
 import { View } from 'react-native';
 import { addDays, daysBetween } from '../engine/dates';
 import { DISCLAIMER, MIN_AGE, lossBlockedReason } from '../engine/safety';
+import { EASY_MPH } from '../engine/training';
 import type { Activity, Allergen, Diet, Equipment, Goal, PainArea, Profile, Screening, Sex, Sport } from '../engine/types';
 import { CM_PER_INCH, readWeight, showWeight, weightUnit } from '../engine/units';
 import { currentWeight } from '../store/state';
@@ -61,10 +63,20 @@ export default function Setup() {
   const [answers, setAnswers] = useState<Partial<Screening>>(old?.screening ?? {});
   const [injury, setInjury] = useState<PainArea | 'none' | null>(old ? 'none' : null);
 
-  const heightCm =
-    units === 'metric' ? toNumber(cm) : toNumber(feet) === null ? null : (toNumber(feet)! * 12 + (toNumber(inches) ?? 0)) * CM_PER_INCH;
+  // The fields show rounded values. Keep the exact ones until the text is changed, so switching units or
+  // opening this screen and saving never shifts a height or logs a new weight.
+  const [exactCm, setExactCm] = useState<number | null>(old?.heightCm ?? null);
+  const [exactKg, setExactKg] = useState<number | null>(old ? currentWeight(state) : null);
+  const ft = toNumber(feet);
+  const inch = inches.trim() ? toNumber(inches) : 0;
+  const typedCm = units === 'metric' ? toNumber(cm) : ft === null || inch === null || inch >= 12 ? null : (ft * 12 + inch) * CM_PER_INCH;
+  const sameHeight =
+    exactCm !== null && typedCm !== null &&
+    (units === 'metric' ? typedCm === Math.round(exactCm) : ft! * 12 + inch! === Math.round(exactCm / CM_PER_INCH));
+  const heightCm = sameHeight ? exactCm : typedCm;
   const shownWeight = toNumber(weight);
-  const weightKg = shownWeight === null ? null : readWeight(shownWeight, units);
+  const sameWeight = exactKg !== null && shownWeight === showWeight(exactKg, units);
+  const weightKg = shownWeight === null ? null : sameWeight ? exactKg : readWeight(shownWeight, units);
   const years = toNumber(age);
   const heightOk = heightCm !== null && heightCm >= 120 && heightCm <= 230;
   const weightOk = weightKg !== null && weightKg >= 35 && weightKg <= 300;
@@ -72,11 +84,20 @@ export default function Setup() {
   const questions = QUESTIONS.filter(([k]) => k !== 'pregnant' || sex === 'female');
   const screened = questions.every(([k]) => answers[k] !== undefined) && injury !== null;
 
-  const valid = [
-    sports.length > 0 && goal !== null,
-    days.length > 0,
-    heightOk && weightOk && ageOk && sex !== null,
-    screened,
+  const wantsLoss = trim || goal === 'loseWeight';
+
+  /** What still has to be filled in on this step, or null when it is complete. */
+  const missing = [
+    !sports.length ? 'Pick at least one sport to continue.' : goal === null ? 'Pick your first goal to continue.' : null,
+    !days.length ? 'Pick at least one day to continue.' : null,
+    !heightOk
+      ? units === 'metric' ? 'Enter your height, between 120 and 230 cm.' : 'Enter your height, between 4 and 7½ feet, with inches from 0 to 11.'
+      : !weightOk
+        ? `Enter your weight, between ${units === 'metric' ? '35 and 300 kg' : '78 and 661 lb'}.`
+        : !ageOk
+          ? `Enter your age, between ${MIN_AGE} and 100.`
+          : sex === null ? 'Choose female or male to continue.' : null,
+    !screened ? 'Answer every question to continue.' : null,
   ][step - 1];
 
   const screening = Object.fromEntries(
@@ -90,13 +111,15 @@ export default function Setup() {
     const profile: Profile = {
       sports, goal: goal!, targetDate, experience, days: [...days].sort(), minutesPerSession: minutes, equipment, units,
       heightCm: heightCm!, weightKg: weightKg!, age: Math.floor(years!), sex: sex!, activity,
-      trimWeight: trim || goal === 'loseWeight', diet, allergies, screening,
+      trimWeight: wantsLoss, diet, allergies, screening,
       doctorCleared: !newFlag && (old?.doctorCleared ?? false),
       tone: old?.tone ?? 'encouraging',
       startDate: old?.startDate ?? today,
     };
-    dispatch({ type: 'saveProfile', profile, today, injury: injury === 'none' ? null : injury });
-    router.replace('/today');
+    // A chest pain stop only ends with a doctor, so a milder area picked here never replaces it.
+    const keepPain = injury === 'none' || state.pain?.area === 'chest';
+    dispatch({ type: 'saveProfile', profile, today, injury: keepPain ? null : injury });
+    router.dismissTo('/today');
   };
 
   const heading = (text: string) => <T size={20} weight="display" tone="light">{text}</T>;
@@ -106,7 +129,9 @@ export default function Setup() {
       : null;
 
   return (
-    <Screen dark bottomInset>
+    // A new key per step starts each step at the top instead of where the last one was scrolled to.
+    <Screen key={step} dark bottomInset>
+      <StatusBar style="light" />
       <View>
         <T tone="lightMuted">Step {step} of 4</T>
         <View style={{ height: 6, borderRadius: 3, backgroundColor: colors.darkTrack, marginTop: 8 }}>
@@ -152,6 +177,9 @@ export default function Setup() {
           </View>
           {heading('Longest you can spend')}
           <Choices dark value={minutes} onChange={setMinutes} options={[[30, '30 min'], [45, '45 min'], [60, '60 min'], [90, '90 min'], [120, '2 hours']]} />
+          {goal === 'ride20' && minutes < 120 && (
+            <T tone="lime">A 20-mile ride takes a beginner about 1 hour 50 minutes. With this limit your rides stop at about {Math.floor((minutes / 60) * EASY_MPH)} miles. Pick 2 hours to reach the goal; early rides stay short.</T>
+          )}
           {heading('Your experience')}
           <Choices dark value={experience} onChange={setExperience} options={[['new', 'New to this'], ['some', 'Some experience']]} />
           {sports.includes('lifting') && (
@@ -169,8 +197,12 @@ export default function Setup() {
           <Choices dark value={units} options={[['imperial', 'lb and miles'], ['metric', 'kg and km']]}
             onChange={(u) => {
               if (u === units) return;
-              if (weightKg !== null) setWeight(String(showWeight(weightKg, u)));
+              if (weightKg !== null) {
+                setExactKg(weightKg);
+                setWeight(String(showWeight(weightKg, u)));
+              }
               if (heightCm !== null) {
+                setExactCm(heightCm);
                 const total = Math.round(heightCm / CM_PER_INCH);
                 setFeet(String(Math.floor(total / 12)));
                 setInches(String(total % 12));
@@ -197,8 +229,12 @@ export default function Setup() {
           <Choices dark value={sex} onChange={setSex} options={[['female', 'Female'], ['male', 'Male']]} />
           {heading('A normal day')}
           <Choices dark value={activity} onChange={setActivity} options={[['sitting', 'Mostly sitting'], ['onFeet', 'On my feet'], ['physical', 'Physical job']]} />
-          {heading('Trim weight slowly?')}
-          <Choices dark value={trim || goal === 'loseWeight' ? 'yes' : 'no'} onChange={(v) => setTrim(v === 'yes')} options={[['no', 'No'], ['yes', 'Yes']]} />
+          {goal !== 'loseWeight' && (
+            <>
+              {heading('Trim weight slowly?')}
+              <Choices dark value={trim ? 'yes' : 'no'} onChange={(v) => setTrim(v === 'yes')} options={[['no', 'No'], ['yes', 'Yes']]} />
+            </>
+          )}
           {heading('Food')}
           <Choices dark value={diet} onChange={setDiet} options={[['any', 'Anything'], ['vegetarian', 'Vegetarian'], ['vegan', 'Vegan']]} />
           <T tone="lightMuted">Any allergies?</T>
@@ -225,17 +261,18 @@ export default function Setup() {
             <Choices dark value={injury} onChange={setInjury}
               options={[['none', old ? 'No change' : 'No'], ['lower', 'Legs, hips or back'], ['upper', 'Arms or shoulders'], ['chest', 'Chest']]} />
           </View>
-          {trim && blocked && <T tone="lime">{blocked}</T>}
+          {wantsLoss && blocked && <T tone="lime">{blocked}</T>}
         </>
       )}
 
       <View style={{ flex: 1 }} />
       <T size={13} tone="lightMuted">{DISCLAIMER}</T>
-      <Button kind="lime" label={step < 4 ? 'Continue' : 'Show my plan'} disabled={!valid} onPress={() => (step < 4 ? setStep(step + 1) : finish())} />
+      {missing && <T tone="light">{missing}</T>}
+      <Button kind="lime" label={step < 4 ? 'Continue' : 'Show my plan'} disabled={missing !== null} onPress={() => (step < 4 ? setStep(step + 1) : finish())} />
       {step > 1 ? (
         <Button kind="outline" label="Back" onPress={() => setStep(step - 1)} />
       ) : old ? (
-        <Button kind="outline" label="Cancel" onPress={() => router.replace('/today')} />
+        <Button kind="outline" label="Cancel" onPress={() => (router.canGoBack() ? router.back() : router.replace('/today'))} />
       ) : null}
     </Screen>
   );

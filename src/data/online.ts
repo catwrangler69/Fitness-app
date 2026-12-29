@@ -5,7 +5,7 @@ import type { Food } from '../engine/food';
  * share-alike for combined databases, so its results are never merged into the built-in list.
  */
 const num = (v: unknown): number | null => {
-  const n = typeof v === 'string' ? Number(v) : v;
+  const n = typeof v === 'string' && v.trim() ? Number(v) : v; // Number('') is 0, so blanks must stay missing
   return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : null;
 };
 const round = (n: number) => Math.round(n * 10) / 10;
@@ -20,13 +20,15 @@ export function parseOpenFoodFacts(json: any): Food | null {
   const carbs = num(n.carbohydrates_100g);
   const fat = num(n.fat_100g);
   if (kcal === null || protein === null || carbs === null || fat === null) return null;
+  // Volunteers type these in. Pure fat has 900 kcal per 100 g, so more than that is a mistake.
+  if (kcal > 950 || protein + carbs + fat > 105) return null;
   const grams = num(p.serving_quantity);
   const share = grams ? grams / 100 : 1;
   const brand = typeof p.brands === 'string' ? p.brands.split(',')[0].trim() : '';
   const name = [p.product_name || 'Unnamed product', brand].filter(Boolean).join(', ');
   return {
     name,
-    serving: grams ? p.serving_size || `${grams} g` : '100 g',
+    serving: grams ? p.serving_size || `${grams} g` : '100 g (or ml)',
     kcal: Math.round(kcal * share),
     protein: round(protein * share),
     carbs: round(carbs * share),
@@ -70,19 +72,33 @@ export async function searchUsda(query: string): Promise<Food[]> {
   const key = process.env.EXPO_PUBLIC_USDA_API_KEY || 'DEMO_KEY';
   const params = new URLSearchParams({ api_key: key, query, pageSize: '10', dataType: 'Foundation,SR Legacy' });
   const { status, json } = await getJson(`https://api.nal.usda.gov/fdc/v1/foods/search?${params}`);
-  if (status === 429) throw new Error('USDA search limit reached. Try again later, or add your own free key (see README).');
+  if (status === 429) throw new Error('USDA search limit reached. Try again later, or add it under My own.');
   if (!json) throw new Error('USDA search is not available right now.');
   return parseUsda(json);
 }
 
+/** Short 8-digit US codes (UPC-E, starting with 0) stand for a full 12-digit code, which is how products are listed. */
+export function fullBarcode(code: string): string {
+  const m = /^0(\d{5})(\d)(\d)$/.exec(code);
+  if (!m) return code;
+  const [, d, last, check] = m;
+  const middle =
+    last <= '2' ? `${d.slice(0, 2)}${last}0000${d.slice(2)}`
+    : last === '3' ? `${d.slice(0, 3)}00000${d.slice(3)}`
+    : last === '4' ? `${d.slice(0, 4)}00000${d.slice(4)}`
+    : `${d}0000${last}`;
+  return `0${middle}${check}`;
+}
+
 export async function lookupBarcode(code: string): Promise<Food | null> {
-  const clean = code.replace(/\D/g, '');
+  const clean = fullBarcode(code.replace(/\D/g, ''));
   if (clean.length < 8 || clean.length > 14) return null;
   const { status, json } = await getJson(
     `https://world.openfoodfacts.org/api/v2/product/${clean}.json?fields=product_name,brands,nutriments,serving_size,serving_quantity`,
-    { 'User-Agent': 'FitnessCoachApp/0.1 (https://github.com/catwrangler69/Fitness-app)' },
+    { 'User-Agent': 'FitnessCoachApp/0.1' },
   );
   if (status === 404) return null;
-  if (!json) throw new Error('Barcode lookup is not available right now.');
+  if (status === 429) throw new Error('Open Food Facts limit reached. Try again in a minute.');
+  if (!json) throw new Error('Open Food Facts is not available right now.');
   return parseOpenFoodFacts(json);
 }

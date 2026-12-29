@@ -61,6 +61,8 @@ export interface Session {
   miles?: number;
   climbFt?: number;
   heartRate?: [number, number];
+  /** Running only: index in RUN_STAGES. */
+  stage?: number;
   steps: { title: string; note: string; moveId?: string }[];
   why: string;
   lighterWeek: boolean;
@@ -75,10 +77,12 @@ export interface LiftResult {
 export interface SessionResult {
   status: 'done' | 'skipped';
   sport: Sport;
-  /** The day it was done or skipped. */
+  /** The day it was done, or the day the skip was recorded. */
   date: string;
   minutes?: number;
   miles?: number;
+  /** Running only: the stage of the session that was done, copied from the session. */
+  stage?: number;
   avgHr?: number;
   avgWatts?: number;
   lifts?: LiftResult[];
@@ -87,6 +91,8 @@ export interface SessionResult {
 export interface CheckIn {
   sleep?: 'good' | 'okay' | 'poor';
   body?: 'fresh' | 'sore' | 'pain';
+  /** Pain was reported this day. Stays set when `body` is answered again later. */
+  hurt?: boolean;
 }
 
 export interface PainPause {

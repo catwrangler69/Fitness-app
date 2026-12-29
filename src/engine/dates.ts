@@ -22,8 +22,13 @@ export function weekday(iso: string): number {
   return (utc(iso).getUTCDay() + 6) % 7;
 }
 
+const mondays = new Map<string, string>();
+
+/** The Monday of this week. Remembered, because the plan looks up every logged day many times. */
 export function weekStart(iso: string): string {
-  return addDays(iso, -weekday(iso));
+  let monday = mondays.get(iso);
+  if (!monday) mondays.set(iso, (monday = addDays(iso, -weekday(iso))));
+  return monday;
 }
 
 export function daysBetween(a: string, b: string): number {

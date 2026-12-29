@@ -16,7 +16,7 @@ export default function Settings() {
 
   return (
     <Screen bottomInset>
-      <Button kind="link" label="‹ Back" style={{ alignSelf: 'flex-start' }} onPress={() => (router.canGoBack() ? router.back() : router.replace('/today'))} />
+      <Button kind="link" label="‹ Back" style={{ alignSelf: 'flex-start', paddingHorizontal: 0 }} onPress={() => (router.canGoBack() ? router.back() : router.replace('/today'))} />
       <T size={28} weight="display">Settings</T>
 
       <T size={16} weight="bold">Coach tone</T>

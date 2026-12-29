@@ -1,4 +1,5 @@
 import type { Food, FoodEntry } from '../engine/food';
+import { addDays } from '../engine/dates';
 import type { Records } from '../engine/schedule';
 import type { CheckIn, PainArea, Profile, SessionResult, Tone } from '../engine/types';
 
@@ -34,7 +35,7 @@ export type Action =
   | { type: 'toggleFavorite'; food: Food }
   | { type: 'checkIn'; date: string; checkIn: CheckIn }
   | { type: 'reportPain'; date: string; area: PainArea }
-  | { type: 'clearPain' }
+  | { type: 'clearPain'; date: string }
   | { type: 'recordSession'; id: string; result: SessionResult }
   | { type: 'undoSession'; id: string }
   | { type: 'moveSession'; id: string; date: string }
@@ -51,6 +52,17 @@ function withWeight(list: AppState['weights'], date: string, kg: number) {
   return [...list.filter((w) => w.date !== date), { date, kg }].sort((a, b) => a.date.localeCompare(b.date));
 }
 
+/**
+ * `hurt` stays on the day even if the user later taps Fresh, so that week never counts as progress.
+ * Chest pain is never replaced by a milder area; only clearing it ends the stop.
+ */
+function withPain(s: AppState, date: string, area: PainArea): Pick<AppState, 'pain' | 'checkIns'> {
+  return {
+    pain: s.pain?.area === 'chest' ? s.pain : { area, since: s.pain?.since ?? date },
+    checkIns: { ...s.checkIns, [date]: { ...s.checkIns[date], body: 'pain', hurt: true } },
+  };
+}
+
 export function reducer(s: AppState, a: Action): AppState {
   switch (a.type) {
     case 'load':
@@ -61,7 +73,7 @@ export function reducer(s: AppState, a: Action): AppState {
         ...s,
         profile: a.profile,
         weights: changed ? withWeight(s.weights, a.today, a.profile.weightKg) : s.weights,
-        pain: a.injury ? { area: a.injury, since: a.today } : s.pain,
+        ...(a.injury && withPain(s, a.today, a.injury)),
       };
     }
     case 'setTone':
@@ -86,14 +98,13 @@ export function reducer(s: AppState, a: Action): AppState {
     case 'checkIn':
       return { ...s, checkIns: { ...s.checkIns, [a.date]: { ...s.checkIns[a.date], ...a.checkIn } } };
     case 'reportPain':
-      return {
-        ...s,
-        pain: { area: a.area, since: a.date },
-        checkIns: { ...s.checkIns, [a.date]: { ...s.checkIns[a.date], body: 'pain' } },
-      };
+      return { ...s, ...withPain(s, a.date, a.area) };
     case 'clearPain': {
-      // Keep the history, so the week with pain still does not count towards progression.
-      return { ...s, pain: null };
+      if (!s.pain) return s;
+      // Mark every day the pain lasted, so none of those weeks counts towards progression.
+      const checkIns = { ...s.checkIns };
+      for (let d = s.pain.since; d <= a.date; d = addDays(d, 1)) checkIns[d] = { ...checkIns[d], hurt: true };
+      return { ...s, pain: null, checkIns };
     }
     case 'recordSession':
       return { ...s, results: { ...s.results, [a.id]: a.result } };

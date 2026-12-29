@@ -11,10 +11,12 @@ export default function TabsLayout() {
       screenOptions={{
         headerShown: false,
         tabBarActiveTintColor: colors.green,
+        tabBarActiveBackgroundColor: colors.tint,
         tabBarInactiveTintColor: colors.muted,
         tabBarIconStyle: { display: 'none' },
-        tabBarLabelStyle: { fontFamily: fonts.semi, fontSize: 13 },
-        tabBarItemStyle: { justifyContent: 'center' },
+        tabBarLabelStyle: { fontFamily: fonts.semi, fontSize: 13, marginStart: 0, marginEnd: 0 },
+        // Without icons the label is centred only in the side-by-side layout.
+        tabBarLabelPosition: 'beside-icon',
       }}
     >
       <Tabs.Screen name="today" options={{ title: 'Today' }} />

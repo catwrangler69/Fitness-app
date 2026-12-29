@@ -24,11 +24,13 @@ export function lossBlockedReason(p: Profile, weightKg: number): string | null {
   return null;
 }
 
+/** Largest daily deficit that stays inside the weekly loss limit. */
+export const maxDeficitByRate = (weightKg: number) => (weightKg * MAX_WEEKLY_LOSS * KCAL_PER_KG) / 7;
+
 export function calorieDeficit(p: Profile, weightKg: number): number {
   const wantsLoss = p.trimWeight || p.goal === 'loseWeight';
   if (!wantsLoss || lossBlockedReason(p, weightKg)) return 0;
-  const maxByRate = (weightKg * MAX_WEEKLY_LOSS * KCAL_PER_KG) / 7;
-  return Math.round(Math.min(DEFAULT_DEFICIT, MAX_DEFICIT, maxByRate));
+  return Math.round(Math.min(DEFAULT_DEFICIT, MAX_DEFICIT, maxDeficitByRate(weightKg)));
 }
 
 /**

@@ -2,7 +2,7 @@ import { router } from 'expo-router';
 import { useState } from 'react';
 import { View } from 'react-native';
 import { DAY_NAMES, longLabel, weekday } from '../../engine/dates';
-import { DISCLAIMER } from '../../engine/safety';
+import { DISCLAIMER, clearance } from '../../engine/safety';
 import { movedMessage } from '../../engine/tone';
 import type { PainArea } from '../../engine/types';
 import { climbUnit, distanceUnit, showClimb, showDistance } from '../../engine/units';
@@ -10,6 +10,9 @@ import { useDay } from '../../store/store';
 import { Bar, Button, Card, Choices, Screen, T } from '../../ui/components';
 import { colors } from '../../ui/theme';
 
+const AREAS: [PainArea, string][] = [
+  ['lower', 'Legs, hips or back'], ['upper', 'Arms or shoulders'], ['chest', 'Chest, breathing or dizziness'],
+];
 const TITLES = { cycling: 'ride', lifting: 'lifting', running: 'run' };
 
 function Stat({ value, label }: { value: string | number; label: string }) {
@@ -32,7 +35,11 @@ export default function Today() {
       : `Today: ${session.title.toLowerCase()}`
     : done.length
       ? 'Today: workout done'
-      : 'Today: rest day';
+      : clearance(profile) === 'stop' || state.pain?.area === 'chest'
+        ? 'Today: training paused'
+        : state.pain
+          ? 'Today: rest and recover'
+          : 'Today: rest day';
   const units = profile.units;
 
   return (
@@ -48,9 +55,9 @@ export default function Today() {
       {notes.map((note) => (
         <Card key={note} style={{ backgroundColor: colors.warn }}><T>{note}</T></Card>
       ))}
-      {session?.movedFrom && session.status === 'planned' && session.movedFrom < today && (
+      {session?.movedFrom && session.status === 'planned' && session.movedFrom < today && state.moves[session.id] !== today && (
         <Card style={{ backgroundColor: colors.tint }}>
-          <T>{movedMessage(profile.tone, session.sport, DAY_NAMES[weekday(session.movedFrom)], 'Today')}</T>
+          <T>{movedMessage(profile.tone, session.sport, DAY_NAMES[weekday(session.movedFrom)], DAY_NAMES[weekday(today)])}</T>
         </Card>
       )}
 
@@ -95,13 +102,18 @@ export default function Today() {
         <Choices value={check.sleep} onChange={(sleep) => dispatch({ type: 'checkIn', date: today, checkIn: { sleep } })}
           options={[['good', 'Good'], ['okay', 'Okay'], ['poor', 'Poor']]} />
         <T size={15} weight="semi">How does your body feel?</T>
-        <Choices value={askArea ? 'pain' : state.pain ? 'pain' : check.body}
-          onChange={(body) => {
-            if (body === 'pain') return setAskArea(true);
-            setAskArea(false);
-            dispatch({ type: 'checkIn', date: today, checkIn: { body } });
-          }}
-          options={[['fresh', 'Fresh'], ['sore', 'Sore'], ['pain', 'Pain']]} />
+        {state.pain ? (
+          <T>You reported pain: {AREAS.find(([a]) => a === state.pain?.area)?.[1].toLowerCase()}.</T>
+        ) : (
+          // A pain report from earlier today that has since cleared is not shown as current.
+          <Choices value={askArea ? 'pain' : check.body === 'pain' ? null : check.body}
+            onChange={(body) => {
+              if (body === 'pain') return setAskArea(true);
+              setAskArea(false);
+              dispatch({ type: 'checkIn', date: today, checkIn: { body } });
+            }}
+            options={[['fresh', 'Fresh'], ['sore', 'Sore'], ['pain', 'Pain']]} />
+        )}
         {askArea && (
           <>
             <T>Where does it hurt?</T>
@@ -110,14 +122,18 @@ export default function Today() {
                 dispatch({ type: 'reportPain', date: today, area });
                 setAskArea(false);
               }}
-              options={[['lower', 'Legs, hips or back'], ['upper', 'Arms or shoulders'], ['chest', 'Chest, breathing or dizziness']]} />
+              options={AREAS} />
             <Button kind="link" label="Cancel" onPress={() => setAskArea(false)} />
           </>
         )}
         {state.pain && !askArea && (
-          <Button kind="outline"
-            label={state.pain.area === 'chest' ? 'A doctor has cleared me to train' : 'The pain is gone'}
-            onPress={() => dispatch({ type: 'clearPain' })} />
+          <>
+            <Button kind="outline"
+              label={state.pain.area === 'chest' ? 'A doctor has cleared me to train' : 'The pain is gone'}
+              onPress={() => dispatch({ type: 'clearPain', date: today })} />
+            {/* Chest pain only ends with a doctor, never by picking a milder area. */}
+            {state.pain.area !== 'chest' && <Button kind="link" label="It hurts somewhere else" onPress={() => setAskArea(true)} />}
+          </>
         )}
       </Card>
 

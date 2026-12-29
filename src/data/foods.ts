@@ -65,7 +65,7 @@ export const COMMON_FOODS: Food[] = [
   f('Orange juice', '1 cup', 112, 2, 26, 0),
   f('Sports drink', '12 fl oz', 80, 0, 21, 0),
   f('Energy gel', '1 packet', 100, 0, 25, 0),
-  f('Granola bar', '1 bar', 190, 4, 29, 7),
+  f('Granola bar', '1 bar (1.5 oz)', 190, 4, 29, 7),
   f('Whey protein powder', '1 scoop', 120, 24, 3, 2),
   f('Coffee, black', '1 cup', 2, 0, 0, 0),
   f('Cola', '12 fl oz', 140, 0, 39, 0),
@@ -75,6 +75,9 @@ export const COMMON_FOODS: Food[] = [
 ];
 
 export function searchFoods(foods: Food[], query: string, limit = 8): Food[] {
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  return foods.filter((x) => words.every((w) => x.name.toLowerCase().includes(w))).slice(0, limit);
+  const words = query.toLowerCase().split(/[\s,]+/).filter(Boolean);
+  const find = (list: string[]) => foods.filter((x) => list.every((w) => x.name.toLowerCase().includes(w)));
+  const exact = find(words);
+  // "eggs" and "potatoes" should still find "Egg" and "Potato".
+  return (exact.length ? exact : find(words.map((w) => (w.length > 3 ? w.replace(/(oes|s)$/, (end) => (end === 'oes' ? 'o' : '')) : w)))).slice(0, limit);
 }

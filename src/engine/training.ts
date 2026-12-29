@@ -1,5 +1,5 @@
 import { clearance } from './safety';
-import { climbUnit, showClimb, showWeight } from './units';
+import { climbUnit, kgToLb, showClimb } from './units';
 import type { Equipment, LiftResult, Profile, Session, Sport } from './types';
 
 /** Every fourth week is lighter. */
@@ -90,7 +90,9 @@ export const findMove = (id: string): Move | undefined => Object.values(MOVES).f
 /** Suggested weight in the user's units: a small step up only if every rep felt solid last time. */
 export function nextWeight(moveId: string, last: LiftResult | undefined, units: 'imperial' | 'metric'): number | null {
   if (!last || last.weightKg <= 0) return null;
-  const shown = showWeight(last.weightKg, units);
+  // Round to a quarter kilo or half pound, so 1.25 kg steps do not drift.
+  const grain = units === 'metric' ? 0.25 : 0.5;
+  const shown = Math.round((units === 'metric' ? last.weightKg : kgToLb(last.weightKg)) / grain) * grain;
   if (!last.solid) return shown;
   const smallStep = units === 'metric' ? 1.25 : 2.5;
   return shown + (findMove(moveId)?.area === 'lower' ? smallStep * 2 : smallStep);
@@ -103,21 +105,42 @@ export interface SessionInput {
   weekIndex: number;
   /** Earlier build weeks in which this sport was actually done. */
   progressSteps: number;
+  /** Most this session may ask for, based on what was really done lately: miles, or an index in RUN_STAGES. */
+  limit?: number;
+  /** Lighter than usual after time off or recent pain. */
+  easeBack?: 'break' | 'pain';
 }
+
+export const startStage = (p: Profile) => (p.experience === 'new' ? 0 : 5);
+/** Running time in one stage, without the walking. */
+export const stageRunning = (index: number) => RUN_STAGES[index].runs.reduce((a, r) => a + r, 0);
+/** Whole session time: runs, walks and 5 minutes of walking at each end. */
+export const stageMinutes = (index: number) => 10 + stageRunning(index) + RUN_STAGES[index].runs.length * RUN_STAGES[index].walk;
+
+const EASE_WHY = {
+  break: 'You have had some weeks off, so this starts lower and builds back up.',
+  pain: 'You reported pain in the last week, so this one is lighter.',
+};
 
 export function buildSession(p: Profile, s: SessionInput): Session {
   const easyOnly = clearance(p) !== 'ok';
   const lighter = isLighterWeek(s.weekIndex);
+  const less = lighter || s.easeBack === 'pain';
   const steps = easyOnly ? 0 : s.progressSteps;
+  const limit = s.limit ?? Infinity;
+  // Share of the age-based maximum: easy talking pace, or light effort until a doctor clears more.
+  const [low, high] = easyOnly ? [0.57, 0.63] : [0.65, 0.73];
   const maxHr = 220 - p.age;
-  const heartRate: [number, number] = [Math.round(maxHr * 0.65), Math.round(maxHr * 0.73)];
+  // Blood pressure and heart medicine can hold heart rate down, so no number is given.
+  const heartRate: [number, number] | undefined = p.screening.bloodPressureMeds ? undefined : [Math.round(maxHr * low), Math.round(maxHr * high)];
+  const pace = `Talking pace${heartRate ? `, heart rate ${heartRate[0]}–${heartRate[1]}` : ''}`;
   const base = { id: s.id, sport: s.sport, date: s.date, lighterWeek: lighter };
 
   if (s.sport === 'cycling') {
-    let miles = rideMiles(p, steps);
-    if (lighter) miles = floorHalf(miles * LIGHTER_SHARE);
+    let miles = Math.min(rideMiles(easyOnly ? { ...p, experience: 'new' } : p, steps), limit);
+    if (less) miles = Math.max(0.5, floorHalf(miles * LIGHTER_SHARE));
     miles = Math.min(miles, floorHalf((p.minutesPerSession / 60) * EASY_MPH));
-    const minutes = Math.round(((miles / EASY_MPH) * 60) / 5) * 5;
+    const minutes = Math.max(5, Math.round(((miles / EASY_MPH) * 60) / 5) * 5);
     const climbFt = easyOnly ? 0 : Math.round((miles * CLIMB_FT_PER_MILE) / 50) * 50;
     const warm = Math.min(10, Math.round(minutes / 5));
     const steady = Math.max(0, minutes - warm * 2);
@@ -130,29 +153,44 @@ export function buildSession(p: Profile, s: SessionInput): Session {
       heartRate,
       steps: [
         { title: `Warm up, ${warm} min`, note: 'Spin lightly on flat road' },
-        { title: `Steady riding, ${steady} min`, note: `Talking pace, heart rate ${heartRate[0]}–${heartRate[1]}` },
+        { title: `Steady riding, ${steady} min`, note: pace },
         climbFt
           ? { title: 'Include gentle climbs', note: `About ${showClimb(climbFt, p.units)} ${climbUnit(p.units)} total, shift down early` }
           : { title: 'Stay on flat ground', note: 'Keep it gentle until your doctor clears harder work' },
         { title: `Cool down, ${warm} min`, note: 'Easy spin, then drink water' },
       ],
-      why: lighter
+      why: s.easeBack
+        ? EASE_WHY[s.easeBack]
+        : lighter
         ? 'A lighter week lets your body catch up, so next week can build.'
         : 'Easy miles build your base. Distance goes up at most 10% after a week you actually ride.',
     };
   }
 
   if (s.sport === 'running') {
-    let index = Math.min(RUN_STAGES.length - 1, (p.experience === 'new' ? 0 : 5) + steps);
-    if (lighter) index = Math.max(0, index - 2);
-    const total = (st: RunStage) => 10 + st.runs.reduce((a, r) => a + r + st.walk, 0);
-    while (index > 0 && total(RUN_STAGES[index]) > p.minutesPerSession) index--;
+    if (easyOnly)
+      return {
+        ...base,
+        title: 'Easy walk',
+        minutes: 25,
+        stage: 0,
+        heartRate,
+        steps: [
+          { title: 'Walk, 25 min', note: `${pace}. No running until your doctor clears it` },
+          { title: 'Check in', note: 'Any pain? Record it on Today' },
+        ],
+        why: 'Walking keeps you moving safely until a doctor clears you to run.',
+      };
+    let index = Math.min(RUN_STAGES.length - 1, startStage(p) + steps, limit);
+    if (less) index = Math.max(0, index - 2);
+    while (index > 0 && stageMinutes(index) > p.minutesPerSession) index--;
     const stage = RUN_STAGES[index];
     const same = stage.runs.every((r) => r === stage.runs[0]);
     return {
       ...base,
       title: 'Run and walk',
-      minutes: Math.round(total(stage)),
+      minutes: Math.round(stageMinutes(index)),
+      stage: index,
       heartRate,
       steps: [
         { title: 'Walk, 5 min', note: 'Brisk but relaxed' },
@@ -162,11 +200,12 @@ export function buildSession(p: Profile, s: SessionInput): Session {
         { title: 'Walk, 5 min', note: 'Let your breathing settle' },
         { title: 'Check in', note: 'Any pain? Record it on Today' },
       ],
-      why: 'Walking breaks let your shins and tendons adapt before longer running.',
+      why: s.easeBack ? EASE_WHY[s.easeBack] : 'Walking breaks let your shins and tendons adapt before longer running.',
     };
   }
 
-  const sets = lighter || easyOnly ? 2 : 3;
+  // Three sets of every move take about 35 minutes.
+  const sets = less || s.easeBack || easyOnly || p.minutesPerSession < 35 ? 2 : 3;
   const moves = MOVES[p.equipment];
   return {
     ...base,
@@ -177,6 +216,6 @@ export function buildSession(p: Profile, s: SessionInput): Session {
       title: m.title,
       note: `${sets} sets of ${m.reps} · ${m.note}`,
     })),
-    why: 'Simple moves done well come first. Weight goes up once every rep feels solid.',
+    why: s.easeBack ? EASE_WHY[s.easeBack] : 'Simple moves done well come first. Weight goes up once every rep feels solid.',
   };
 }

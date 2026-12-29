@@ -13,7 +13,8 @@ export interface DayView {
 /** Everything about one day: the training plan decides the food targets. */
 export function dayView(p: Profile, weightKg: number, records: Records, today: string): DayView {
   const plan = weekPlan(p, records, today, today);
-  const todays = plan.find((s) => s.date === today) ?? null;
+  const onToday = plan.filter((s) => s.date === today);
+  const todays = onToday.find((s) => s.status !== 'skipped') ?? onToday[0] ?? null;
   const { session, notes } = adjustForToday(p, records, todays);
 
   // Food follows what was actually done. Planned work counts until it is done or skipped.

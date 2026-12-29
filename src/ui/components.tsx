@@ -145,9 +145,9 @@ export function Field({ label, dark, style, ...props }: TextInputProps & { label
   );
 }
 
-/** Reads a typed number, accepting a comma as the decimal mark. */
+/** Reads a typed number. A comma can be the decimal mark (70,5) or group thousands (1,200). */
 export function toNumber(text: string): number | null {
-  const n = Number(text.trim().replace(',', '.'));
+  const n = Number(/^[1-9]\d{0,2},\d{3}$/.test(text.trim()) ? text.trim().replace(',', '') : text.trim().replace(',', '.'));
   return text.trim() && Number.isFinite(n) && n >= 0 ? n : null;
 }
 

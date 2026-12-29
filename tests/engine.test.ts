@@ -1,13 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { restingEnergy, workoutCalories } from '../src/engine/burn';
-import { addDays, weekStart, weekday } from '../src/engine/dates';
+import { restingEnergy, workoutCalories, type WorkoutEffort } from '../src/engine/burn';
+import { addDays, daysBetween, toISO, weekStart, weekday } from '../src/engine/dates';
 import { dayView } from '../src/engine/day';
 import { allowedIdea, suggestMeals, total } from '../src/engine/food';
 import { dayTargets } from '../src/engine/nutrition';
 import { MAX_DEFICIT, calorieDeficit, clearance, lossBlockedReason } from '../src/engine/safety';
-import { adjustForToday, progressSteps, weekPlan, weekTemplate, type Records } from '../src/engine/schedule';
+import { adjustForToday, liftSuggestion, moveOptions, progressSteps, weekPlan, weekTemplate, type PlannedSession, type Records } from '../src/engine/schedule';
 import { RUN_STAGES, buildSession, nextWeight, rideMiles } from '../src/engine/training';
-import type { Profile, Screening, Sport } from '../src/engine/types';
+import type { Profile, Screening, Session, Sport } from '../src/engine/types';
 import { KG_PER_LB } from '../src/engine/units';
 import { MEAL_IDEAS } from '../src/data/meals';
 
@@ -177,7 +177,7 @@ describe('today', () => {
     expect(dayView(rider, 80, r, '2026-12-29').session).toBeNull();
     const lift = weekPlan(rider, r, '2026-12-31', '2026-12-29').find((s) => s.sport === 'lifting')!;
     const adjusted = adjustForToday(rider, r, lift).session!;
-    expect(adjusted.steps.map((s) => s.moveId)).toEqual(['db-bench', 'db-row']);
+    expect(adjusted.steps.map((s) => s.moveId)).toEqual(['db-bench']);
     r.pain = { area: 'chest', since: '2026-12-29' };
     expect(adjustForToday(rider, r, lift).session).toBeNull();
   });
@@ -196,5 +196,419 @@ describe('food', () => {
     }
     expect(MEAL_IDEAS.filter((i) => allowedIdea(i, 'any', ['dairy'])).every((i) => !i.allergens.includes('dairy'))).toBe(true);
     expect(suggestMeals(MEAL_IDEAS, { ...left, kcal: 100 }, 'any', [])).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Independent review: property tests over many bodies, settings and months.
+// ---------------------------------------------------------------------------
+
+const with_ = (p: Partial<Profile>): Profile => ({ ...rider, trimWeight: false, ...p });
+const flag = (s: Partial<Screening>): Screening => ({ ...clear, ...s });
+const MONDAY = '2027-01-04';
+const random = (seed: number) => {
+  let x = seed * 7919;
+  return () => (x = (x * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+};
+
+interface Sim { p: Profile; r: Records; today: string }
+/** Live one day at a time: do today's session exactly as shown when `trains` says so. */
+function live(p: Profile, days: number, trains: (date: string, i: number) => boolean, hooks: { before?: (s: Sim) => void; after?: (s: Sim, did: PlannedSession | null) => void } = {}): Sim {
+  const s: Sim = { p, r: empty(), today: p.startDate };
+  for (let i = 0; i < days; i++) {
+    hooks.before?.(s);
+    const { session } = dayView(s.p, 80, s.r, s.today);
+    let did: PlannedSession | null = null;
+    if (session?.status === 'planned' && trains(s.today, i)) {
+      s.r.results[session.id] = { status: 'done', sport: session.sport, date: s.today, minutes: session.minutes, miles: session.miles, stage: session.stage };
+      did = session;
+    }
+    hooks.after?.(s, did);
+    s.today = addDays(s.today, 1);
+  }
+  return s;
+}
+const runMinutes = (s: Session) => {
+  const same = s.steps[1]?.title.match(/^Run ([\d.]+) min, walk/);
+  if (same) return Number(same[1]) * Number(s.steps[1].note.match(/(\d+) times/)![1]);
+  return (s.steps[1]?.title.match(/^Run ([\d., ]+) min/)?.[1] ?? '0').split(',').reduce((a, n) => a + Number(n), 0);
+};
+const amount = (s: Session) => (s.sport === 'running' ? runMinutes(s) : (s.miles ?? 0));
+const only = (sport: Sport, o: Partial<Profile> = {}) =>
+  with_({ sports: [sport], goal: sport === 'running' ? 'run5k' : 'ride20', startDate: MONDAY, ...o });
+
+describe('review: food targets', () => {
+  const bodies = function* () {
+    for (const sex of ['female', 'male'] as const)
+      for (const kg of [35, 45, 60, 80, 110, 160, 300])
+        for (const heightCm of [120, 150, 170, 190, 230])
+          for (const age of [18, 40, 70, 100])
+            for (const activity of ['sitting', 'onFeet', 'physical'] as const)
+              for (const trimWeight of [true, false]) yield { p: with_({ sex, heightCm, age, activity, trimWeight }), kg };
+  };
+  const workouts: WorkoutEffort[][] = [
+    [], [{ sport: 'lifting', minutes: 35 }],
+    ...[30, 55, 90, 160, 600].flatMap((minutes) => [
+      [{ sport: 'cycling' as Sport, minutes }], [{ sport: 'running' as Sport, minutes, avgHr: 130 }],
+      [{ sport: 'cycling' as Sport, minutes, avgHr: 250 }], [{ sport: 'cycling' as Sport, minutes, avgWatts: 2000 }],
+    ]),
+  ];
+  it('keeps the floor, the loss rate, the macro bands and an honest reason for every allowed body', () => {
+    const bands = { rest: [3, 5], light: [3, 5], moderate: [5, 7], heavy: [6, 10] };
+    for (const { p, kg } of bodies())
+      for (const w of workouts) {
+        const t = dayTargets(p, kg, w);
+        const ref = Math.min(kg, 30 * (p.heightCm / 100) ** 2);
+        const burn = t.dailyBurn + t.workoutBurn;
+        const checks = {
+          floor: t.kcal >= t.floor && t.floor >= t.resting && t.floor >= (p.sex === 'male' ? 1500 : 1200),
+          lossRate: burn - t.kcal <= (kg * 0.005 * 7700) / 7 + 1 && burn - t.kcal <= MAX_DEFICIT,
+          protein: t.protein / ref >= 1.6 && t.protein / ref <= 2.2,
+          carbsHigh: t.carbs / ref <= bands[t.load][1] + 0.01,
+          // Carbs only fall under the band when eating to full maintenance still leaves no room for them.
+          carbsLow: t.carbs / ref >= bands[t.load][0] - 0.01 || (t.deficit === 0 && t.kcal >= burn - 60),
+          fat: t.fat >= 0.7 * ref - 0.01 && t.fat * 9 >= 0.2 * t.kcal - 25,
+          honest: t.deficit === 0 || Math.abs(burn - t.kcal - t.deficit) <= 60,
+          adds: t.kcal === t.protein * 4 + t.carbs * 4 + t.fat * 9,
+        };
+        const failed = Object.entries(checks).filter(([, ok]) => !ok).map(([k]) => k);
+        if (failed.length) throw new Error(`${failed} ${JSON.stringify({ kg, cm: p.heightCm, age: p.age, sex: p.sex, act: p.activity, trim: p.trimWeight, w, t })}`);
+      }
+  });
+  it('does not turn typing mistakes into huge food targets', () => {
+    const base = { sport: 'cycling' as Sport, minutes: 60 };
+    const top = 11 * 80; // 12 times resting effort for an hour, less the resting part
+    expect(workoutCalories({ ...base, avgHr: 999 }, 80, 35, 'male')).toBeLessThanOrEqual(top);
+    expect(workoutCalories({ ...base, avgWatts: 1500 }, 80, 35, 'male')).toBeLessThanOrEqual(top);
+    expect(workoutCalories({ ...base, minutes: NaN }, 80, 35, 'male')).toBe(0);
+    for (const minutes of [600, 60000]) expect(dayTargets(rider, 80, [{ sport: 'running', minutes, avgHr: 200 }]).kcal).toBeLessThan(7500);
+  });
+  it('does not under-feed heavy women because of the heart rate formula', () => {
+    // Keytel subjects weighed 47-120 kg; outside that range the formula falls to zero.
+    for (const kg of [100, 150, 220, 300])
+      expect(workoutCalories({ sport: 'cycling', minutes: 60, avgHr: 110 }, kg, 40, 'female')).toBeGreaterThanOrEqual(2 * kg - 1);
+  });
+  it('ignores heart rate when medicine makes it misleading', () => {
+    const p = with_({ screening: flag({ bloodPressureMeds: true }), doctorCleared: true });
+    const w = { sport: 'cycling' as Sport, minutes: 60 };
+    expect(dayTargets(p, 80, [{ ...w, avgHr: 95 }])).toEqual(dayTargets(p, 80, [w]));
+    for (const sport of ['cycling', 'running'] as const) {
+      const s = buildSession(p, { id: 'x', sport, date: MONDAY, weekIndex: 0, progressSteps: 0 });
+      expect(s.heartRate).toBeUndefined();
+      expect(JSON.stringify(s.steps)).not.toMatch(/heart rate/i);
+    }
+  });
+  it('takes the workout out of the food target when training is stopped', () => {
+    const rest = dayTargets(rider, 80, []).kcal;
+    expect(dayView({ ...rider, screening: flag({ dizziness: true }) }, 80, empty(), '2026-12-29').targets.kcal).toBe(rest);
+    for (const area of ['lower', 'chest'] as const)
+      expect(dayView(rider, 80, { ...empty(), pain: { area, since: '2026-12-29' } }, '2026-12-29').targets.kcal).toBe(rest);
+  });
+});
+
+describe('review: tone', () => {
+  it('never changes a number', () => {
+    for (let i = 0; i < 60; i++) {
+      const date = addDays('2026-12-29', i);
+      const views = (['encouraging', 'tough', 'numbers'] as const).map((tone) => dayView({ ...rider, tone }, 80, empty(), date));
+      expect(views[1]).toEqual(views[0]);
+      expect(views[2]).toEqual(views[0]);
+    }
+  });
+});
+
+describe('review: screening and pain', () => {
+  const sports: Sport[] = ['cycling', 'running', 'lifting'];
+  it('gives less than the normal plan until a doctor clears it, at any experience level', () => {
+    for (const experience of ['new', 'some'] as const)
+      for (const key of ['heart', 'bloodPressureMeds', 'jointProblem', 'doctorLimit', 'pregnant'] as const)
+        for (const sport of sports) {
+          const p = with_({ experience, sports: [sport], screening: flag({ [key]: true }) });
+          const at = (q: Profile) => buildSession(q, { id: 'x', sport, date: MONDAY, weekIndex: 0, progressSteps: 6 });
+          const held = at(p);
+          if (sport === 'cycling') expect(held.miles).toBeLessThanOrEqual(10);
+          if (sport === 'running') expect(JSON.stringify(held.steps)).not.toMatch(/Run \d/);
+          if (held.heartRate) expect(held.heartRate[1]).toBeLessThan(at({ ...p, doctorCleared: true }).heartRate![1]);
+        }
+  });
+  it('does not jump when the doctor clears someone after months of easy work', () => {
+    for (const sport of ['cycling', 'running'] as const) {
+      const p = only(sport, { screening: flag({ heart: true }) });
+      const s = live(p, 7 * 10, () => true);
+      const next = weekPlan({ ...p, doctorCleared: true }, s.r, s.today, s.today)[0];
+      expect(amount(next)).toBeLessThanOrEqual(sport === 'cycling' ? 11 : 6);
+    }
+  });
+  it('reduces or stops every session for every pain area, moved and future ones too', () => {
+    for (const equipment of ['gym', 'dumbbells', 'bodyweight'] as const)
+      for (const minutesPerSession of [30, 60, 120])
+        for (const area of ['lower', 'upper', 'chest'] as const) {
+          const p = with_({ equipment, minutesPerSession, sports, days: [0, 1, 2, 4, 5], startDate: MONDAY });
+          const r: Records = { ...empty(), moves: { [`${MONDAY}:cycling:0`]: addDays(MONDAY, 3) } };
+          for (const w of [0, 7])
+            for (const s of weekPlan(p, r, addDays(MONDAY, w), MONDAY)) {
+              const a = adjustForToday(p, { ...r, pain: { area, since: MONDAY } }, s);
+              expect(a.notes.length).toBeGreaterThan(0);
+              if (area === 'chest' || (area === 'lower' && s.sport !== 'lifting')) expect(a.session).toBeNull();
+              else if (a.session) expect(a.session.minutes).toBeLessThan(s.minutes);
+            }
+        }
+  });
+  it('does not load a sore back or a sore shoulder with lifting', () => {
+    const ids = (equipment: Profile['equipment'], area: 'lower' | 'upper') => {
+      const p = with_({ equipment, sports: ['lifting'], startDate: MONDAY });
+      const s = weekPlan(p, empty(), MONDAY, MONDAY)[0];
+      return adjustForToday(p, { ...empty(), pain: { area, since: MONDAY } }, s).session?.steps.map((x) => x.moveId) ?? [];
+    };
+    // "Legs, hips or back" is one choice on screen, so rows stop too. A goblet squat hangs from the arms.
+    expect(ids('dumbbells', 'lower')).toEqual(['db-bench']);
+    expect(ids('gym', 'lower')).toEqual(['chest-press']);
+    expect(ids('dumbbells', 'upper')).toEqual([]);
+    expect(ids('gym', 'upper')).toEqual(['leg-press']);
+  });
+  it('makes every sport shorter after a poor night or when sore', () => {
+    for (const sport of sports)
+      for (const minutesPerSession of [30, 60])
+        for (const c of [{ sleep: 'poor' }, { body: 'sore' }] as const)
+          for (const week of [0, 21]) {
+            const p = with_({ sports: [sport], minutesPerSession, startDate: MONDAY });
+            const date = addDays(MONDAY, week + 1);
+            const normal = dayView(p, 80, empty(), date).session!;
+            const easy = dayView(p, 80, { ...empty(), checkIns: { [date]: c } }, date).session!;
+            expect(easy.minutes).toBeLessThan(normal.minutes);
+            if (sport === 'cycling') expect(easy.miles!).toBeLessThan(normal.miles!);
+            expect(easy.climbFt ?? 0).toBe(0);
+          }
+  });
+  it('eases back in the week after pain clears, and an unresolved pain never counts as progress', () => {
+    const p = only('cycling');
+    const s = live(p, 14, () => true);
+    const next = () => weekPlan(p, s.r, s.today, s.today)[0];
+    const normal = next();
+    s.r.checkIns[addDays(s.today, -2)] = { body: 'pain' };
+    expect(next().miles!).toBeLessThanOrEqual(normal.miles! * 0.8);
+    expect(next().why).toMatch(/pain/);
+    // Pain reported on day one and never cleared.
+    s.r.checkIns = {};
+    s.r.pain = { area: 'upper', since: MONDAY };
+    expect(progressSteps(p, s.r, 'cycling', s.today)).toBe(0);
+    // A later "fresh" answer on the same day must not erase the report.
+    s.r.pain = null;
+    s.r.checkIns[MONDAY] = { body: 'fresh', hurt: true };
+    expect(progressSteps(p, s.r, 'cycling', s.today)).toBe(1);
+  });
+});
+
+describe('review: progression', () => {
+  const allowed = (sport: Sport, before: number) => (sport === 'running' ? Math.max(before + 1, before * 1.1) : Math.max(before + 0.5, before * 1.1)) + 1e-9;
+
+  it('never plans more than 10% above the recent best, whatever is missed or changed in settings', () => {
+    for (const sport of ['cycling', 'running'] as const)
+      for (let seed = 1; seed <= 60; seed++) {
+        const rnd = random(seed);
+        const log: { date: string; n: number }[] = [];
+        live(only(sport, { minutesPerSession: 30, startDate: addDays(MONDAY, seed % 7) }), 7 * 26, () => rnd() < 0.75, {
+          before: (s) => {
+            if (rnd() < 0.03) s.p = { ...s.p, minutesPerSession: [30, 45, 60, 90, 120][Math.floor(rnd() * 5)] };
+            if (rnd() < 0.02) s.p = { ...s.p, days: [[1], [1, 3, 5], [0, 1, 2, 3, 4, 5, 6], [5, 6]][Math.floor(rnd() * 4)] };
+            if (rnd() < 0.02) s.p = { ...s.p, experience: rnd() < 0.5 ? 'new' : 'some' };
+            if (rnd() < 0.02) s.p = { ...s.p, goal: rnd() < 0.5 ? 'loseWeight' : 'ride20' };
+          },
+          after: (s, did) => {
+            if (!did) return;
+            expect(did.minutes).toBeLessThanOrEqual(s.p.minutesPerSession);
+            const before = log.filter((l) => l.date < weekStart(s.today));
+            if (before.length)
+              expect(amount(did), `${sport} seed ${seed} ${s.today}`).toBeLessThanOrEqual(allowed(sport, Math.max(...before.slice(-12).map((l) => l.n))));
+            log.push({ date: s.today, n: amount(did) });
+          },
+        });
+      }
+  }, 60_000);
+  it('still reaches the goals when the work is done', () => {
+    const best: Record<string, number[]> = { cycling: [], running: [] };
+    for (const [sport, weeks] of [['cycling', 16], ['running', 34]] as const)
+      live(only(sport), 7 * weeks, () => true, {
+        after: (s, did) => {
+          const w = Math.floor(daysBetween(MONDAY, s.today) / 7);
+          if (did) best[sport][w] = Math.max(best[sport][w] ?? 0, amount(did));
+        },
+      });
+    expect(best.cycling.slice(0, 5)).toEqual([10, 11, 12, 10, 13]);
+    expect(Math.max(...best.cycling)).toBe(20);
+    expect(Math.max(...best.running)).toBe(38);
+  });
+  it('starts again well below the old level after a long break, then builds up', () => {
+    for (const sport of ['cycling', 'running'] as const)
+      for (const off of [3, 4, 6, 10, 30]) {
+        const s = live(only(sport), 7 * 14, () => true);
+        const before = Math.max(...weekPlan(s.p, s.r, addDays(s.today, -7), s.today).map(amount));
+        const back = addDays(s.today, off * 7);
+        const plan = weekPlan(s.p, s.r, back, back);
+        expect(Math.max(...plan.map(amount)) / before, `${sport} ${off} weeks`).toBeLessThanOrEqual(off >= 4 ? 0.5 : 0.8);
+        expect(plan[0].why).toMatch(/weeks off/);
+        if (off >= 4) expect(progressSteps(s.p, s.r, sport, weekStart(back))).toBeLessThan(progressSteps(s.p, s.r, sport, weekStart(s.today)) / 2);
+        expect(amount(plan[0])).toBeGreaterThan(0);
+        // The first session back does not unlock the old distance.
+        s.r.results[plan[0].id] = { status: 'done', sport, date: plan[0].date, minutes: plan[0].minutes, miles: plan[0].miles, stage: plan[0].stage };
+        const nextWeek = addDays(back, 7);
+        expect(Math.max(...weekPlan(s.p, s.r, nextWeek, nextWeek).map(amount))).toBeLessThanOrEqual(allowed(sport, amount(plan[0])));
+      }
+  });
+  it('starts a beginner lower too after six weeks off', () => {
+    const s = live(only('cycling'), 7, () => true);
+    const back = addDays(s.today, 35);
+    expect(weekPlan(s.p, s.r, back, back)[0]).toMatchObject({ miles: 5, lighterWeek: false });
+  });
+  it('starts an added training day at the starting distance, not the long one', () => {
+    const s = live(only('cycling', { days: [1] }), 7 * 12, () => true);
+    const plan = weekPlan({ ...s.p, days: [1, 3, 5] }, s.r, s.today, s.today);
+    expect(plan[0].miles!).toBeGreaterThan(14);
+    expect(plan[1].miles!).toBeLessThanOrEqual(plan[0].miles! * 0.6);
+  });
+  it('follows what was ridden, not what was planned', () => {
+    const p = only('cycling', { days: [1] });
+    const ride = (week: number, miles: number | undefined, minutes: number) =>
+      ({ [`${addDays(MONDAY, week * 7)}:cycling:0`]: { status: 'done' as const, sport: 'cycling' as Sport, date: addDays(MONDAY, week * 7 + 1), minutes, miles } });
+    const week = (n: number, results: Records['results']) => weekPlan(p, { ...empty(), results }, addDays(MONDAY, n * 7), addDays(MONDAY, n * 7))[0].miles;
+    expect(week(1, ride(0, 6.5, 35))).toBe(7);
+    expect(week(2, { ...ride(0, 4, 25), ...ride(1, 4, 25) })).toBe(4.5);
+    // One short ride after a poor night does not undo the week before it.
+    expect(week(2, { ...ride(0, 10, 55), ...ride(1, 6.5, 35) })).toBe(10);
+    // 16 km logged for a 10 mile ride is the same ride. Without a distance, minutes are used.
+    expect(week(1, ride(0, 16 / 1.609344, 55))).toBe(11);
+    expect(week(1, ride(0, undefined, 55))).toBe(11);
+    expect(week(1, ride(0, undefined, 30))).toBe(6);
+  });
+  it('fits the time available for every sport, level and week', () => {
+    for (const sport of ['cycling', 'running', 'lifting'] as const)
+      for (const minutesPerSession of [30, 45, 60, 90, 120])
+        for (const experience of ['new', 'some'] as const)
+          for (let progress = 0; progress < 30; progress++)
+            for (const weekIndex of [0, 3]) {
+              const s = buildSession(with_({ minutesPerSession, experience }), { id: 'x', sport, date: MONDAY, weekIndex, progressSteps: progress });
+              expect(s.minutes).toBeLessThanOrEqual(minutesPerSession);
+              // Three sets of four moves take about 35 minutes.
+              if (sport === 'lifting' && minutesPerSession < 35) expect(s.steps[0].note).toMatch(/^2 sets/);
+            }
+  });
+  it('suggests lifting weights that respect breaks, pain and screening', () => {
+    const p = with_({ sports: ['lifting'], units: 'metric', startDate: MONDAY });
+    const r = empty();
+    r.results.a = { status: 'done', sport: 'lifting', date: MONDAY, lifts: [{ moveId: 'goblet-squat', weightKg: 20, solid: true }] };
+    const on = (n: number, q = p, rec = r) => liftSuggestion(q, rec, 'goblet-squat', addDays(MONDAY, n));
+    expect(on(3)).toBe(22.5);
+    expect(on(42)).toBe(10);
+    expect(on(18)).toBe(15);
+    expect(on(3, { ...p, screening: flag({ heart: true }) })).toBe(20);
+    expect(on(3, p, { ...r, checkIns: { [addDays(MONDAY, 1)]: { body: 'pain' } } })).toBe(20);
+    expect(liftSuggestion(p, r, 'db-bench', MONDAY)).toBeNull();
+    // Small metric steps do not drift from rounding.
+    expect(nextWeight('db-bench', { moveId: 'db-bench', weightKg: 11.25, solid: true }, 'metric')).toBe(12.5);
+  });
+});
+
+describe('review: schedule', () => {
+  const apart = (a: string, b: string) => Math.abs(daysBetween(a, b));
+  const key = (monday: string, sport: Sport, n = 0) => `${monday}:${sport}:${n}`;
+
+  it('holds its rules over months of random life: one a day, rest between same sports, training days only', () => {
+    for (let seed = 1; seed <= 25; seed++) {
+      const rnd = random(seed);
+      const pick = <V,>(list: V[]) => list[Math.floor(rnd() * list.length)];
+      const done: { date: string; sport: Sport }[] = [];
+      // Starts on every weekday, runs over New Year and both daylight saving changes.
+      live(with_({ sports: ['running', 'lifting', 'cycling'].slice(0, 1 + (seed % 3)) as Sport[], goal: 'loseWeight', days: [0, 2, 4, 6], startDate: addDays('2026-10-19', seed % 7) }), 170, () => rnd() < 0.6, {
+        before: (s) => {
+          if (rnd() < 0.03) s.p = { ...s.p, days: pick([[0, 6], [1, 3, 5], [0, 1, 2, 3, 4, 5, 6], [5, 6], [2]]) };
+          const plan = weekPlan(s.p, s.r, s.today, s.today).filter((e) => e.status === 'planned' && e.date >= s.today);
+          if (plan.length && rnd() < 0.15)
+            s.r.moves[pick(plan).id] = pick([0, 1, 2, 3, 4, 5, 6].map((d) => addDays(weekStart(s.today), d)).filter((d) => d >= s.today));
+          if (plan.length && rnd() < 0.05) {
+            const e = pick(plan);
+            s.r.results[e.id] = { status: 'skipped', sport: e.sport, date: s.today };
+          }
+        },
+        after: (s, did) => {
+          if (did) {
+            for (const d of done) {
+              expect(d.date).not.toBe(s.today);
+              if (did.sport !== 'cycling' && d.sport === did.sport) expect(apart(d.date, s.today), `seed ${seed} ${s.today}`).toBeGreaterThan(1);
+            }
+            done.push({ date: s.today, sport: did.sport });
+          }
+          const two = [...weekPlan(s.p, s.r, s.today, s.today), ...weekPlan(s.p, s.r, addDays(s.today, 7), s.today)];
+          expect(new Set(two.map((e) => e.id)).size).toBe(two.length);
+          const open = two.filter((e) => e.status === 'planned' && e.date >= s.today);
+          expect(new Set(open.map((e) => e.date)).size).toBe(open.length);
+          for (const e of open) {
+            expect(s.p.days.includes(weekday(e.date)) || s.r.moves[e.id] === e.date).toBe(true);
+            expect(weekStart(e.date)).toBe(e.id.slice(0, 10));
+            if (e.sport !== 'cycling')
+              for (const o of [...open.filter((x) => x !== e), ...done])
+                if (o.sport === e.sport) expect(apart(o.date, e.date), `seed ${seed} ${s.today} ${e.id}`).toBeGreaterThan(1);
+            for (const d of done) expect(d.date).not.toBe(e.date);
+          }
+        },
+      });
+    }
+  }, 60_000);
+  it('shows today’s workout when another session is skipped or done today', () => {
+    const p = with_({ days: [0, 1, 3], startDate: MONDAY });
+    const plan = weekPlan(p, empty(), MONDAY, MONDAY);
+    const r = empty();
+    const later = plan[2];
+    r.results[later.id] = { status: 'skipped', sport: later.sport, date: MONDAY };
+    expect(dayView(p, 80, r, MONDAY).session?.id).toBe(plan[0].id);
+    // Doing Thursday's session today does not stack today's on top of it.
+    r.results[later.id] = { status: 'done', sport: later.sport, date: MONDAY, minutes: 40 };
+    const v = dayView(p, 80, r, MONDAY);
+    expect(v.session?.id).toBe(later.id);
+    expect(v.targets.workoutBurn).toBe(workoutCalories({ sport: later.sport, minutes: 40 }, 80, 35, 'male'));
+  });
+  it('counts a session done early from next week as today’s work', () => {
+    const p = with_({ days: [0, 6], sports: ['cycling'], startDate: MONDAY });
+    const sunday = addDays(MONDAY, 6);
+    const r = empty();
+    r.results[key(addDays(MONDAY, 7), 'cycling')] = { status: 'done', sport: 'cycling', date: sunday, minutes: 55 };
+    expect(weekPlan(p, r, sunday, sunday).some((s) => s.status === 'planned' && s.date === sunday)).toBe(false);
+  });
+  it('keeps finished sessions when training days or sports change', () => {
+    const p = with_({ days: [0, 1, 2, 3, 4, 5], startDate: MONDAY });
+    const r = empty();
+    for (const s of weekPlan(p, r, MONDAY, MONDAY)) r.results[s.id] = { status: 'done', sport: s.sport, date: s.date, minutes: 30 };
+    const total = Object.keys(r.results).length;
+    for (const change of [{ days: [1] }, { sports: ['running'] as Sport[], goal: 'run5k' as const }])
+      expect(weekPlan({ ...p, ...change }, r, MONDAY, addDays(MONDAY, 5)).filter((s) => s.status === 'done').length).toBe(total);
+  });
+  it('gives a manual move the day it asked for and never stacks two on it', () => {
+    const p = with_({ days: [0, 2, 4], sports: ['cycling', 'lifting'], startDate: MONDAY });
+    const [first, second] = weekPlan(p, empty(), MONDAY, MONDAY);
+    const plan = weekPlan(p, { ...empty(), moves: { [first.id]: second.date } }, MONDAY, MONDAY);
+    expect(plan.find((s) => s.id === first.id)?.date).toBe(second.date);
+    expect(new Set(plan.map((s) => s.date)).size).toBe(plan.length);
+    // A move outside its own week is ignored.
+    const out = weekPlan(p, { ...empty(), moves: { [first.id]: addDays(MONDAY, 9) } }, MONDAY, MONDAY);
+    expect(out.find((s) => s.id === first.id)?.date).toBe(first.date);
+  });
+  it('offers only days that a move can really use', () => {
+    const p = with_({ days: [0, 3], sports: ['lifting'], goal: 'stronger', startDate: MONDAY });
+    const id = key(MONDAY, 'lifting');
+    // Not Wednesday to Friday (next to Thursday's lifting), not Sunday (next to Monday's).
+    const days = moveOptions(p, empty(), id, MONDAY);
+    expect(days).toEqual([addDays(MONDAY, 1), addDays(MONDAY, 5)]);
+    for (const d of days) expect(weekPlan(p, { ...empty(), moves: { [id]: d } }, MONDAY, MONDAY).find((s) => s.id === id)?.date).toBe(d);
+  });
+  it('counts days correctly over year ends, leap days and clock changes', () => {
+    expect(addDays('2026-12-31', 1)).toBe('2027-01-01');
+    expect(addDays('2028-02-28', 1)).toBe('2028-02-29');
+    let d = '2026-01-01';
+    for (let i = 0; i < 1500; i++, d = addDays(d, 1)) {
+      expect(weekday(addDays(d, 1))).toBe((weekday(d) + 1) % 7);
+      expect(daysBetween(d, addDays(d, 7))).toBe(7);
+      const [y, m, day] = d.split('-').map(Number);
+      expect(toISO(new Date(y, m - 1, day, 0, 30))).toBe(d);
+      expect(toISO(new Date(y, m - 1, day, 23, 30))).toBe(d);
+    }
   });
 });

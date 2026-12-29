@@ -1,14 +1,17 @@
 import { useState } from 'react';
 import { View } from 'react-native';
 import { addDays, daysBetween, weekStart } from '../../engine/dates';
-import { weekPlan } from '../../engine/schedule';
-import { GOAL_MILES, isLighterWeek, rideMiles } from '../../engine/training';
-import { distanceUnit, readWeight, showDistance, showWeight, weightUnit } from '../../engine/units';
+import { progressSteps, weekPlan } from '../../engine/schedule';
+import { EASY_MPH, GOAL_MILES, isLighterWeek, rideMiles } from '../../engine/training';
+import { KM_PER_MILE, distanceUnit, readWeight, showDistance, showWeight, weightUnit } from '../../engine/units';
+import { clearance } from '../../engine/safety';
 import { useDay } from '../../store/store';
 import { Bar, Button, Card, Field, Screen, T, toNumber } from '../../ui/components';
 import { colors } from '../../ui/theme';
 
 const GOAL_NAME = { ride20: 'first 20-mile ride', run5k: 'first 5K run', stronger: 'get stronger', loseWeight: 'lose some weight' };
+/** What was logged, to one decimal. Planned distances are rounded to halves instead. */
+const loggedDistance = (miles: number, units: 'imperial' | 'metric') => Math.round((units === 'metric' ? miles * KM_PER_MILE : miles) * 10) / 10;
 const RUN_GOAL_MINUTES = 35;
 
 export default function Progress() {
@@ -28,21 +31,26 @@ export default function Progress() {
   });
   const top = Math.max(1, ...weeks.map((w) => w.miles));
 
-  // Sessions up to today, over the whole plan.
-  let due = 0;
-  let completed = 0;
+  // Every recorded session counts, even if training days changed since. Missed ones come from the plan,
+  // but a week never has more sessions due than planned.
+  const results = Object.entries(state.results);
+  const completed = done.length;
+  let due = results.length;
   for (let w = 0; w < weekCount; w++) {
     const monday = addDays(firstWeek, w * 7);
-    for (const s of weekPlan(profile, state, monday, today)) {
-      if (s.status === 'done') completed++;
-      if (s.status !== 'planned' || s.date < today) due++;
-    }
+    const plan = weekPlan(profile, state, monday, today);
+    const missed = plan.filter((s) => s.status === 'planned' && s.date < today).length;
+    const recorded = results.filter(([id]) => id.startsWith(monday)).length;
+    due += Math.min(missed, Math.max(0, plan.length - recorded));
   }
+
+  // Compared in the units shown, so a logged 32 km counts as the 20-mile goal.
+  const rideShare = (miles: number) => loggedDistance(miles, units) / showDistance(GOAL_MILES, units);
 
   const goal = (() => {
     if (profile.goal === 'ride20') {
       const best = longest(profile.startDate, addDays(today, 1));
-      return { line: `Longest ride: ${showDistance(best, units)} ${distanceUnit(units)}`, share: best / GOAL_MILES };
+      return { line: `Longest ride: ${loggedDistance(best, units)} ${distanceUnit(units)}`, share: rideShare(best) };
     }
     if (profile.goal === 'run5k') {
       const best = Math.max(0, ...done.filter((r) => r.sport === 'running').map((r) => r.minutes ?? 0));
@@ -50,19 +58,34 @@ export default function Progress() {
     }
     if (profile.goal === 'stronger') {
       const lifts = done.filter((r) => r.sport === 'lifting').length;
-      return { line: `${lifts} lifting sessions done`, share: null };
+      return { line: `${lifts} lifting ${lifts === 1 ? 'session' : 'sessions'} done`, share: null };
     }
     return { line: `Weight now: ${showWeight(weightKg, units)} ${weightUnit(units)}`, share: null };
   })();
 
   const pace = (() => {
     if (profile.goal !== 'ride20' || !profile.targetDate) return null;
-    const left = Math.max(0, Math.floor(daysBetween(today, profile.targetDate) / 7));
-    // Build weeks still to come, assuming none are missed.
-    const steps = Array.from({ length: weekCount - 1 + left }, (_, i) => i).filter((i) => !isLighterWeek(i)).length;
-    return rideMiles(profile, steps) >= GOAL_MILES
-      ? `On pace: ${left} weeks to go.`
-      : `Tight: ${left} weeks may not be enough at a safe build. Consider a later date.`;
+    if (rideShare(longest(profile.startDate, addDays(today, 1))) >= 1) return 'You reached your goal.';
+    if (clearance(profile) !== 'ok') return 'Distance stays the same until a doctor clears you. You can confirm that in Settings.';
+    if (profile.targetDate < today) return 'Your target date has passed. You can set a new one in Settings.';
+    if (Math.floor((profile.minutesPerSession / 60) * EASY_MPH * 2) / 2 < GOAL_MILES) {
+      return `A ride this long takes about ${Math.round(((GOAL_MILES / EASY_MPH) * 60) / 5) * 5} min at an easy pace. Your limit is ${profile.minutesPerSession} min; you can raise it in Settings.`;
+    }
+    const left = Math.floor(daysBetween(today, profile.targetDate) / 7);
+    // Progress so far, then every build week up to the target date, assuming none are missed.
+    const monday = weekStart(today);
+    const weeksAhead = Math.floor(daysBetween(monday, weekStart(profile.targetDate)) / 7);
+    let steps = progressSteps(profile, state, 'cycling', monday);
+    let best = 0;
+    for (let i = 0; i <= weeksAhead; i++) {
+      if (isLighterWeek(weekCount - 1 + i)) continue;
+      best = Math.max(best, rideMiles(profile, steps));
+      steps++;
+    }
+    const time = left < 1 ? 'less than a week' : left === 1 ? '1 week' : `${left} weeks`;
+    return best >= GOAL_MILES
+      ? `On pace: ${time} to go.`
+      : `Tight: ${time} may not be enough at a safe build. Consider a later date.`;
   })();
 
   const first = state.weights[0]?.kg ?? weightKg;
@@ -93,8 +116,8 @@ export default function Progress() {
           <T size={15} weight="bold">Longest ride by week ({distanceUnit(units)})</T>
           <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 10, height: 130 }}>
             {weeks.map((w) => (
-              <View key={w.index} accessible accessibilityLabel={`Week ${w.index + 1}: ${showDistance(w.miles, units)}`} style={{ flex: 1, alignItems: 'center', gap: 4 }}>
-                <T size={12}>{showDistance(w.miles, units)}</T>
+              <View key={w.index} accessible accessibilityLabel={`Week ${w.index + 1}: ${loggedDistance(w.miles, units)}`} style={{ flex: 1, alignItems: 'center', gap: 4 }}>
+                <T size={12}>{loggedDistance(w.miles, units)}</T>
                 <View style={{ width: '100%', maxWidth: 40, borderRadius: 6, height: 4 + (w.miles / top) * 76, backgroundColor: isLighterWeek(w.index) ? colors.border : colors.green }} />
                 <T size={12}>{isLighterWeek(w.index) ? 'Easy' : `W${w.index + 1}`}</T>
               </View>
@@ -110,8 +133,10 @@ export default function Progress() {
       </View>
 
       <Card>
-        <Field label={`Today's weight, ${weightUnit(units)}`} keyboardType="decimal-pad" value={weight}
-          placeholder={String(showWeight(weightKg, units))} onChangeText={setWeight} />
+        <View style={{ flexDirection: 'row' }}>
+          <Field label={`Today's weight, ${weightUnit(units)}`} keyboardType="decimal-pad" value={weight}
+            placeholder={String(showWeight(weightKg, units))} onChangeText={setWeight} />
+        </View>
         <Button label="Save weight" disabled={enteredKg === null || enteredKg < 35 || enteredKg > 300}
           onPress={() => {
             dispatch({ type: 'logWeight', date: today, kg: enteredKg! });
