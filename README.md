@@ -1,6 +1,6 @@
 # Coach
 
-A beginner coach for cycling, weightlifting and running. Today's workout sets today's food targets, and what you log changes what comes next.
+A coach for cycling, weightlifting and running, for beginners and for people who already train. Today's workout sets today's food targets, and what you log changes what comes next.
 
 This is the core app: setup, Today, Train, Eat and Progress. It is not medical advice.
 
@@ -45,7 +45,7 @@ Barcodes use [Open Food Facts](https://openfoodfacts.org), under the Open Databa
 | `src/ui` | Shared colors, fonts and controls |
 | `tests` | Automated tests |
 
-Run the checks with `npm test` and `npm run typecheck`.
+Run the checks with `npm test` and `npm run typecheck`. The tests include 100 simulated people using the app for 12 weeks. For more, run `SIM_PEOPLE=1000 npm test`.
 
 ## Before a public launch
 

@@ -1,10 +1,12 @@
 import { addDays, daysBetween, weekday, weekStart } from './dates';
 import { clearance } from './safety';
-import { EASY_MPH, MOVES, RUN_STAGES, buildSession, isLighterWeek, nextWeight, rideMiles, stageMinutes, stageRunning, startMiles, startStage } from './training';
+import { MOVES, buildSession, isLighterWeek, lastStage, mph, nextWeight, rideMiles, stageMinutes, stageRunning, startMiles, startStage } from './training';
 import type { CheckIn, LiftResult, PainPause, Profile, Session, SessionResult, Sport } from './types';
 
 const MAX_SESSIONS_PER_WEEK = 5;
-const GOAL_SPORT: Partial<Record<Profile['goal'], Sport>> = { ride20: 'cycling', run5k: 'running', stronger: 'lifting' };
+/** People who already train still get one full rest day. */
+const MAX_SESSIONS_REGULAR = 6;
+const GOAL_SPORT: Partial<Record<Profile['goal'], Sport>> = { ride20: 'cycling', ride50: 'cycling', run5k: 'running', run10k: 'running', stronger: 'lifting' };
 /** Sports that need a rest day between two sessions of the same kind. */
 const NEEDS_GAP: Sport[] = ['lifting', 'running'];
 
@@ -18,7 +20,7 @@ const templates = new Map<string, Slot[]>();
 
 /** Which sport goes on which weekday. One session a day, goal sport first. */
 export function weekTemplate(p: Profile): Slot[] {
-  const key = JSON.stringify([p.days, p.sports, p.goal]);
+  const key = JSON.stringify([p.days, p.sports, p.goal, p.experience, p.current]);
   let slots = templates.get(key);
   if (!slots) templates.set(key, (slots = makeTemplate(p)));
   return slots;
@@ -29,9 +31,19 @@ function makeTemplate(p: Profile): Slot[] {
   if (!days.length || !p.sports.length) return [];
   const goalSport = GOAL_SPORT[p.goal];
   const sports = [...p.sports].sort((a, b) => Number(b === goalSport) - Number(a === goalSport));
-  const total = Math.min(days.length, MAX_SESSIONS_PER_WEEK, sports.length * 2);
+  const regular = p.experience === 'regular';
+  const most: Record<Sport, number> = {
+    cycling: (regular && p.current?.ridesPerWeek) || 2,
+    running: (regular && p.current?.runsPerWeek) || 2,
+    lifting: 2,
+  };
+  const available = sports.reduce((a, s) => a + most[s], 0);
+  const total = Math.min(days.length, regular ? MAX_SESSIONS_REGULAR : MAX_SESSIONS_PER_WEEK, available);
   const wanted: Sport[] = [];
-  for (let i = 0; wanted.length < total; i++) wanted.push(sports[i % sports.length]);
+  for (let i = 0; wanted.length < total; i++) {
+    const s = sports[i % sports.length];
+    if (wanted.filter((x) => x === s).length < most[s]) wanted.push(s);
+  }
 
   // Try every placement and keep the one that uses the most sessions with the best spacing.
   let best: { score: number; slots: (Sport | null)[] } = { score: -Infinity, slots: [] };
@@ -79,6 +91,18 @@ function makeTemplate(p: Profile): Slot[] {
   best.slots.forEach((sport, i) => {
     if (sport) out.push({ sport, day: days[i], n: n[sport]++ });
   });
+  if (regular) {
+    // The last ride or run of the week is the long one (0), and the middle one is the harder one (1).
+    for (const sport of ['cycling', 'running'] as const) {
+      const own = out.filter((s) => s.sport === sport);
+      const long = own.pop();
+      if (!long) continue;
+      long.n = 0;
+      const [middle] = own.splice(Math.floor(own.length / 2), 1);
+      if (middle) middle.n = 1;
+      own.forEach((s, i) => (s.n = i + 2));
+    }
+  }
   return out;
 }
 
@@ -167,7 +191,7 @@ function readiness(p: Profile, records: Records, sport: Sport, monday: string, t
       const back = Math.max(1, Math.floor(best * kept * 2) / 2);
       return gap >= LONG_BREAK_DAYS ? Math.min(back, startMiles(p)) : back;
     }
-    if (kept === 1) return Math.min(RUN_STAGES.length - 1, best + (grows ? 1 : 0));
+    if (kept === 1) return Math.min(lastStage(p), best + (grows ? 1 : 0));
     let index = best;
     while (index > 0 && stageRunning(index) > stageRunning(best) * kept) index--;
     return gap >= LONG_BREAK_DAYS ? Math.min(index, startStage(p)) : index;
@@ -193,9 +217,9 @@ function readiness(p: Profile, records: Records, sport: Sport, monday: string, t
     const build = w >= 0 && !isLighterWeek(w);
     const planned = sport === 'cycling'
       ? Math.min(rideMiles(p, steps), limit ?? Infinity)
-      : Math.min(RUN_STAGES.length - 1, startStage(p) + steps, limit ?? Infinity);
+      : Math.min(lastStage(p), startStage(p) + steps, limit ?? Infinity);
     const amounts = done.map((r) => {
-      if (sport === 'cycling') return snapHalf(r.miles || (r.minutes ? (r.minutes / 60) * EASY_MPH : planned));
+      if (sport === 'cycling') return snapHalf(r.miles || (r.minutes ? (r.minutes / 60) * mph(p) : planned));
       // The stage that was done, or the highest one that fits in the time logged.
       const minutes = r.minutes ?? Infinity;
       if (r.stage !== undefined && minutes >= stageMinutes(r.stage) * 0.9) return r.stage;
@@ -342,10 +366,13 @@ export function weekPlan(p: Profile, records: Records, date: string, today: stri
     let r = ready.get(s.sport);
     if (!r) {
       r = readiness(p, records, s.sport, monday, today);
-      if (r.limit === undefined && s.sport === 'cycling') {
-        // In the first week there is no earlier work to go by, so a short first ride limits the next one.
-        const ridden = Object.values(records.results).filter((x) => x.sport === 'cycling' && x.status === 'done' && x.miles && x.date >= monday && x.date <= sunday);
-        if (ridden.length) r = { ...r, limit: growMiles(snapHalf(Math.max(...ridden.map((x) => x.miles!)))) };
+      if (r.limit === undefined && s.sport !== 'lifting') {
+        // In the first week there is no earlier work to go by, so a short or easy first session limits the next one.
+        const done = Object.values(records.results).filter((x) => x.sport === s.sport && x.status === 'done' && x.date >= monday && x.date <= sunday);
+        const miles = done.flatMap((x) => (x.miles ? [x.miles] : []));
+        const stages = done.flatMap((x) => (x.stage === undefined ? [] : [x.stage]));
+        if (s.sport === 'cycling' && miles.length) r = { ...r, limit: growMiles(snapHalf(Math.max(...miles))) };
+        if (s.sport === 'running' && stages.length) r = { ...r, limit: Math.min(lastStage(p), Math.max(...stages) + 1) };
       }
       ready.set(s.sport, r);
     }
@@ -354,6 +381,7 @@ export function weekPlan(p: Profile, records: Records, date: string, today: stri
       sport: s.sport,
       date: when,
       weekIndex,
+      n: s.n,
       progressSteps: r.steps,
       limit: r.limit !== undefined && s.n >= r.usual ? extraSessionLimit(p, s.sport, r.limit) : r.limit,
       easeBack: !result && hurtLately(records, when) ? 'pain' : r.backFromBreak ? 'break' : undefined,
@@ -401,6 +429,9 @@ function shorten(s: PlannedSession): PlannedSession {
   return {
     ...s,
     minutes,
+    title: s.hard ? 'Very easy ride' : s.title,
+    hard: undefined,
+    heartRate: s.hard ? undefined : s.heartRate,
     miles: s.miles === undefined ? undefined : Math.max(0.5, Math.floor(((s.miles * minutes) / s.minutes) * 2) / 2),
     climbFt: s.climbFt === undefined ? undefined : 0,
     steps: [{ title: `Very easy, ${minutes} min`, note: s.sport === 'running' ? 'Walk more than you run' : 'Flat road, gentle spin' }],

@@ -141,6 +141,7 @@ function Workout({ session, day, all, onRecord }: {
           minutes: minutesValue ?? session.minutes,
           miles: shown === null ? undefined : readDistance(shown, units),
           stage: session.stage,
+          hard: session.hard,
           avgHr: toNumber(hr) ?? undefined,
           avgWatts: toNumber(watts) ?? undefined,
           lifts: weighted.flatMap((s) => {

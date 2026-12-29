@@ -20,8 +20,8 @@ export function dayView(p: Profile, weightKg: number, records: Records, today: s
   // Food follows what was actually done. Planned work counts until it is done or skipped.
   const efforts: WorkoutEffort[] = Object.values(records.results)
     .filter((r) => r.date === today && r.status === 'done')
-    .map((r) => ({ sport: r.sport, minutes: r.minutes ?? 0, avgHr: r.avgHr, avgWatts: r.avgWatts }));
-  if (session && session.status === 'planned') efforts.push({ sport: session.sport, minutes: session.minutes });
+    .map((r) => ({ sport: r.sport, minutes: r.minutes ?? 0, miles: r.miles, avgHr: r.avgHr, avgWatts: r.avgWatts }));
+  if (session && session.status === 'planned') efforts.push({ sport: session.sport, minutes: session.minutes, miles: session.miles });
 
   return { session, notes, targets: dayTargets(p, weightKg, efforts) };
 }

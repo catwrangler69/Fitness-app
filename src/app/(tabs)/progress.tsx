@@ -2,17 +2,21 @@ import { useState } from 'react';
 import { View } from 'react-native';
 import { addDays, daysBetween, weekStart } from '../../engine/dates';
 import { progressSteps, weekPlan } from '../../engine/schedule';
-import { EASY_MPH, GOAL_MILES, isLighterWeek, rideMiles } from '../../engine/training';
+import { fitnessScore } from '../../engine/fitness';
+import { GOAL_MILES, RIDE_GOAL, isLighterWeek, mph, rideMiles } from '../../engine/training';
 import { KM_PER_MILE, distanceUnit, readWeight, showDistance, showWeight, weightUnit } from '../../engine/units';
 import { clearance } from '../../engine/safety';
 import { useDay } from '../../store/store';
 import { Bar, Button, Card, Field, Screen, T, toNumber } from '../../ui/components';
 import { colors } from '../../ui/theme';
 
-const GOAL_NAME = { ride20: 'first 20-mile ride', run5k: 'first 5K run', stronger: 'get stronger', loseWeight: 'lose some weight' };
+const GOAL_NAME = {
+  fitness: 'build my fitness', ride20: 'first 20-mile ride', ride50: 'ride 50 miles', run5k: 'first 5K run', run10k: 'run a 10K',
+  stronger: 'get stronger', loseWeight: 'lose some weight' };
 /** What was logged, to one decimal. Planned distances are rounded to halves instead. */
 const loggedDistance = (miles: number, units: 'imperial' | 'metric') => Math.round((units === 'metric' ? miles * KM_PER_MILE : miles) * 10) / 10;
 const RUN_GOAL_MINUTES = 35;
+const MILES_10K = 6.2;
 
 export default function Progress() {
   const { state, dispatch, today, profile, weightKg } = useDay();
@@ -44,11 +48,24 @@ export default function Progress() {
     due += Math.min(missed, Math.max(0, plan.length - recorded));
   }
 
+  const rideGoal = RIDE_GOAL[profile.goal] ?? GOAL_MILES;
+  const speed = mph(profile);
+  const score = fitnessScore(profile, done, today);
+  const monthAgo = addDays(today, -28);
+  const scoreChange = monthAgo >= profile.startDate ? score - fitnessScore(profile, done.filter((r) => r.date <= monthAgo), monthAgo) : null;
+
   // Compared in the units shown, so a logged 32 km counts as the 20-mile goal.
-  const rideShare = (miles: number) => loggedDistance(miles, units) / showDistance(GOAL_MILES, units);
+  const rideShare = (miles: number) => loggedDistance(miles, units) / showDistance(rideGoal, units);
 
   const goal = (() => {
-    if (profile.goal === 'ride20') {
+    if (profile.goal === 'fitness') {
+      return { line: `Fitness score: ${score}`, share: null };
+    }
+    if (profile.goal === 'run10k') {
+      const best = Math.max(0, ...done.filter((r) => r.sport === 'running').map((r) => r.miles ?? 0));
+      return { line: `Longest run: ${loggedDistance(best, units)} ${distanceUnit(units)}`, share: best / MILES_10K };
+    }
+    if (profile.goal === 'ride20' || profile.goal === 'ride50') {
       const best = longest(profile.startDate, addDays(today, 1));
       return { line: `Longest ride: ${loggedDistance(best, units)} ${distanceUnit(units)}`, share: rideShare(best) };
     }
@@ -64,12 +81,13 @@ export default function Progress() {
   })();
 
   const pace = (() => {
-    if (profile.goal !== 'ride20' || !profile.targetDate) return null;
+    if (profile.goal === 'fitness') return scoreChange === null ? 'It rises with steady training and falls with time off.' : `${scoreChange >= 0 ? 'Up' : 'Down'} ${Math.abs(scoreChange)} in 4 weeks.`;
+    if (!RIDE_GOAL[profile.goal] || !profile.targetDate) return null;
     if (rideShare(longest(profile.startDate, addDays(today, 1))) >= 1) return 'You reached your goal.';
     if (clearance(profile) !== 'ok') return 'Distance stays the same until a doctor clears you. You can confirm that in Settings.';
     if (profile.targetDate < today) return 'Your target date has passed. You can set a new one in Settings.';
-    if (Math.floor((profile.minutesPerSession / 60) * EASY_MPH * 2) / 2 < GOAL_MILES) {
-      return `A ride this long takes about ${Math.round(((GOAL_MILES / EASY_MPH) * 60) / 5) * 5} min at an easy pace. Your limit is ${profile.minutesPerSession} min; you can raise it in Settings.`;
+    if (Math.floor((profile.minutesPerSession / 60) * speed * 2) / 2 < rideGoal) {
+      return `A ride this long takes about ${Math.round(((rideGoal / speed) * 60) / 5) * 5} min at an easy pace. Your limit is ${profile.minutesPerSession} min; you can raise it in Settings.`;
     }
     const left = Math.floor(daysBetween(today, profile.targetDate) / 7);
     // Progress so far, then every build week up to the target date, assuming none are missed.
@@ -83,7 +101,7 @@ export default function Progress() {
       steps++;
     }
     const time = left < 1 ? 'less than a week' : left === 1 ? '1 week' : `${left} weeks`;
-    return best >= GOAL_MILES
+    return best >= rideGoal
       ? `On pace: ${time} to go.`
       : `Tight: ${time} may not be enough at a safe build. Consider a later date.`;
   })();
@@ -129,6 +147,7 @@ export default function Progress() {
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12 }}>
         {stat(`${completed} of ${Math.max(due, completed)}`, 'workouts done')}
         {stat(`${change > 0 ? '+' : ''}${Math.round(change * 10) / 10} ${weightUnit(units)}`, 'weight change')}
+        {profile.goal !== 'fitness' && stat(String(score), 'fitness score')}
         {stat(`${logged} ${logged === 1 ? 'day' : 'days'}`, 'food logged this week')}
       </View>
 
@@ -142,7 +161,7 @@ export default function Progress() {
             dispatch({ type: 'logWeight', date: today, kg: enteredKg! });
             setWeight('');
           }} />
-        <T size={12} tone="muted">Your food targets use your latest weight.</T>
+        <T size={12} tone="muted">Your food targets use your latest weight. The fitness score is your average daily training over about six weeks: an easy hour adds about 50 points to that day.</T>
       </Card>
     </Screen>
   );

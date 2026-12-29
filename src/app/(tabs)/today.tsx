@@ -70,7 +70,7 @@ export default function Today() {
             <Stat value={session.minutes} label="minutes" />
           </View>
           {session.heartRate && (
-            <T tone="light">Heart rate {session.heartRate[0]}–{session.heartRate[1]}. You should be able to hold a conversation.</T>
+            <T tone="light">Heart rate {session.heartRate[0]}–{session.heartRate[1]}. {session.hard ? 'That is for the harder blocks. Keep the rest easy.' : 'You should be able to hold a conversation.'}</T>
           )}
           <Button kind="lime" label={session.status === 'done' ? 'See what you logged' : 'See the workout'} onPress={() => router.push('/train')} />
         </Card>

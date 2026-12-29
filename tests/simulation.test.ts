@@ -3,6 +3,8 @@ import { COMMON_FOODS } from '../src/data/foods';
 import { MEAL_IDEAS } from '../src/data/meals';
 import { addDays, weekStart } from '../src/engine/dates';
 import { dayView } from '../src/engine/day';
+import { fitnessScore } from '../src/engine/fitness';
+import { clearance } from '../src/engine/safety';
 import { remaining, suggestMeals, total } from '../src/engine/food';
 import { weekPlan } from '../src/engine/schedule';
 import { RUN_STAGES } from '../src/engine/training';
@@ -25,8 +27,9 @@ it('100 simulated people can use the app for 12 weeks without breaking a rule', 
     let s: AppState = initialState;
     const act = (a: Action) => { s = reducer(s, a); };
     act({ type: 'saveProfile', profile: person.profile, today: start, injury: null });
-    let bestRide = 0;
-    let bestRun = 0;
+    // Regular riders and runners already do what they reported in setup.
+    let bestRide = person.profile.current?.rideMiles ?? 0;
+    let bestRun = person.profile.current?.runMinutes ?? 0;
 
     for (let d = 0; d < DAYS; d++) {
       const today = addDays(start, d);
@@ -60,6 +63,11 @@ it('100 simulated people can use the app for 12 weeks without breaking a rule', 
       if (!open && (flagged || s.pain)) count.paused++;
 
       const plan = weekPlan(p, s, today, today);
+      if (plan.length > 6) bad('no rest day in the week');
+      if (plan.filter((x) => x.hard).length > 1) bad('more than one hard ride in a week');
+      if (open?.hard && (p.experience !== 'regular' || clearance(p) !== 'ok' || s.pain || s.checkIns[today]?.sleep === 'poor')) bad('hard ride offered when it should be easy');
+      const score = fitnessScore(p, Object.values(s.results), today);
+      if (!Number.isFinite(score) || score < 0 || score > 300) bad(`fitness score ${score}`);
       const upcoming = plan.filter((x) => x.status === 'planned' && x.date >= today).map((x) => x.date);
       if (new Set(upcoming).size !== upcoming.length) bad(`two workouts on one day: ${upcoming}`);
       if (new Set(plan.map((x) => x.id)).size !== plan.length) bad('duplicate session');
@@ -88,7 +96,7 @@ it('100 simulated people can use the app for 12 weeks without breaking a rule', 
           count.workouts++;
           const after = dayView(p, kg, s, today);
           if (after.session?.status !== 'done') bad('finished workout does not show as done');
-          if (Math.abs(after.targets.kcal - t.kcal) > 900) bad(`target moved ${after.targets.kcal - t.kcal} after logging the planned workout`);
+          if (Math.abs(after.targets.kcal - t.kcal) > Math.max(900, t.workoutBurn)) bad(`target moved ${after.targets.kcal - t.kcal} after logging the planned workout`);
         } else if (r.chance(0.4)) {
           act({ type: 'recordSession', id: open.id, result: { status: 'skipped', sport: open.sport, date: today } });
           count.skipped++;

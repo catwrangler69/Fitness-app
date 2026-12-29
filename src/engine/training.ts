@@ -11,13 +11,24 @@ export const GOAL_MILES = 20;
 
 const floorHalf = (n: number) => Math.floor(n * 2) / 2;
 
+const regular = (p: Profile) => (p.experience === 'regular' ? p.current : undefined);
+
+/** Riding speed for planning: what the user reported, or an easy beginner pace. */
+export const mph = (p: Profile) => Math.min(22, Math.max(8, regular(p)?.mph ?? EASY_MPH));
+
+/** Distance goals in miles. */
+export const RIDE_GOAL: Partial<Record<Profile['goal'], number>> = { ride20: GOAL_MILES, ride50: 50 };
+
 export function startMiles(p: Profile): number {
+  const usual = regular(p)?.rideMiles;
+  if (usual) return Math.min(100, Math.max(3, floorHalf(usual)));
   return p.experience === 'new' ? 10 : 14;
 }
 
 /** Ride distance after `steps` completed build weeks. Each step adds at most 10%. */
 export function rideMiles(p: Profile, steps: number): number {
-  const cap = p.goal === 'ride20' ? GOAL_MILES : 30;
+  const start = startMiles(p);
+  const cap = regular(p)?.rideMiles ? Math.max(start, RIDE_GOAL[p.goal] ?? Math.min(100, start * 2)) : (RIDE_GOAL[p.goal] ?? 30);
   let miles = Math.min(startMiles(p), cap);
   for (let i = 0; i < steps; i++) miles = Math.min(cap, floorHalf(miles * 1.1));
   return miles;
@@ -53,7 +64,12 @@ export const RUN_STAGES: RunStage[] = [
   { runs: [16, 10, 8], walk: 2 },
   { runs: [22, 13], walk: 2 },
   { runs: [30, 8], walk: 2 },
+  // Continuous runs, for the 10K goal and for people who already run.
+  ...[40, 44, 48, 52, 57, 62, 68, 74, 81, 89].map((m) => ({ runs: [m], walk: 0 })),
 ];
+const LAST_WALK_RUN = 22;
+/** The highest stage this person's plan can reach. */
+export const lastStage = (p: Profile) => (regular(p)?.runMinutes || p.goal === 'run10k' ? RUN_STAGES.length - 1 : LAST_WALK_RUN);
 
 interface Move {
   id: string;
@@ -103,6 +119,8 @@ export interface SessionInput {
   sport: Sport;
   date: string;
   weekIndex: number;
+  /** Which session of this sport in the week. For regular riders and runners 0 is the long one. */
+  n?: number;
   /** Earlier build weeks in which this sport was actually done. */
   progressSteps: number;
   /** Most this session may ask for, based on what was really done lately: miles, or an index in RUN_STAGES. */
@@ -111,7 +129,13 @@ export interface SessionInput {
   easeBack?: 'break' | 'pain';
 }
 
-export const startStage = (p: Profile) => (p.experience === 'new' ? 0 : 5);
+export function startStage(p: Profile): number {
+  const usual = regular(p)?.runMinutes;
+  if (!usual) return p.experience === 'new' ? 0 : 5;
+  let index = RUN_STAGES.length - 1;
+  while (index > 0 && stageRunning(index) > usual) index--;
+  return index;
+}
 /** Running time in one stage, without the walking. */
 export const stageRunning = (index: number) => RUN_STAGES[index].runs.reduce((a, r) => a + r, 0);
 /** Whole session time: runs, walks and 5 minutes of walking at each end. */
@@ -122,8 +146,10 @@ const EASE_WHY = {
   pain: 'You reported pain in the last week, so this one is lighter.',
 };
 
-export function buildSession(p: Profile, s: SessionInput): Session {
-  const easyOnly = clearance(p) !== 'ok';
+export function buildSession(profile: Profile, s: SessionInput): Session {
+  const easyOnly = clearance(profile) !== 'ok';
+  const p: Profile = easyOnly && profile.experience === 'regular' ? { ...profile, experience: 'new' } : profile;
+  const n = s.n ?? 0;
   const lighter = isLighterWeek(s.weekIndex);
   const less = lighter || s.easeBack === 'pain';
   const steps = easyOnly ? 0 : s.progressSteps;
@@ -137,16 +163,45 @@ export function buildSession(p: Profile, s: SessionInput): Session {
   const base = { id: s.id, sport: s.sport, date: s.date, lighterWeek: lighter };
 
   if (s.sport === 'cycling') {
-    let miles = Math.min(rideMiles(easyOnly ? { ...p, experience: 'new' } : p, steps), limit);
+    const trained = !!regular(p)?.rideMiles;
+    const speed = mph(p);
+    const perWeek = regular(p)?.ridesPerWeek ?? 0;
+    const long = trained && n === 0 && perWeek > 1;
+    // One harder ride a week, only for people who ride often, and never when easing back.
+    const tempo = trained && n === 1 && perWeek >= 3 && !less && !s.easeBack;
+    // Shorter rides grow at half the pace of the long one, so the whole week builds.
+    const usualRide = startMiles(p) + floorHalf((Math.min(rideMiles(p, steps), limit) - startMiles(p)) / 2);
+    let miles = Math.min(trained && n > 0 ? usualRide : rideMiles(easyOnly ? { ...p, experience: 'new' } : p, steps), limit);
+    // Someone who already rides less than the beginner distance keeps their own.
+    if (easyOnly && profile.current?.rideMiles) miles = Math.min(miles, startMiles(profile));
     if (less) miles = Math.max(0.5, floorHalf(miles * LIGHTER_SHARE));
-    miles = Math.min(miles, floorHalf((p.minutesPerSession / 60) * EASY_MPH));
-    const minutes = Math.max(5, Math.round(((miles / EASY_MPH) * 60) / 5) * 5);
+    miles = Math.min(miles, floorHalf((p.minutesPerSession / 60) * speed));
+    const minutes = Math.max(5, Math.round(((miles / speed) * 60) / 5) * 5);
     const climbFt = easyOnly ? 0 : Math.round((miles * CLIMB_FT_PER_MILE) / 50) * 50;
     const warm = Math.min(10, Math.round(minutes / 5));
     const steady = Math.max(0, minutes - warm * 2);
+    if (tempo && steady >= 30) {
+      const hardHr: [number, number] | undefined = heartRate && [Math.round(maxHr * 0.76), Math.round(maxHr * 0.84)];
+      return {
+        ...base,
+        title: 'Tempo ride',
+        minutes,
+        miles,
+        climbFt,
+        heartRate: hardHr,
+        hard: true,
+        steps: [
+          { title: `Warm up, ${warm} min`, note: 'Build up gently' },
+          { title: 'Two harder blocks, 10 min each', note: `You can speak in short phrases${hardHr ? `, heart rate ${hardHr[0]}–${hardHr[1]}` : ''}. Ride 5 min easy between them` },
+          ...(steady > 25 ? [{ title: `Easy riding, ${steady - 25} min`, note: pace }] : []),
+          { title: `Cool down, ${warm} min`, note: 'Easy spin, then drink water' },
+        ],
+        why: 'One harder ride a week raises your fitness. The rest stay easy so you recover.',
+      };
+    }
     return {
       ...base,
-      title: lighter ? 'Lighter ride' : 'Easy ride',
+      title: lighter ? 'Lighter ride' : long ? 'Long ride' : 'Easy ride',
       minutes,
       miles,
       climbFt,
@@ -154,6 +209,7 @@ export function buildSession(p: Profile, s: SessionInput): Session {
       steps: [
         { title: `Warm up, ${warm} min`, note: 'Spin lightly on flat road' },
         { title: `Steady riding, ${steady} min`, note: pace },
+        ...(minutes >= 90 ? [{ title: 'Eat as you ride', note: 'About 30 to 60 g of carbs an hour, and drink regularly' }] : []),
         climbFt
           ? { title: 'Include gentle climbs', note: `About ${showClimb(climbFt, p.units)} ${climbUnit(p.units)} total, shift down early` }
           : { title: 'Stay on flat ground', note: 'Keep it gentle until your doctor clears harder work' },
@@ -163,6 +219,10 @@ export function buildSession(p: Profile, s: SessionInput): Session {
         ? EASE_WHY[s.easeBack]
         : lighter
         ? 'A lighter week lets your body catch up, so next week can build.'
+        : trained
+        ? long
+          ? 'The long ride builds endurance. It grows at most 10% after a week you complete.'
+          : 'Easy miles build your base and let you recover between the harder days. They grow slowly, behind your long ride.'
         : 'Easy miles build your base. Distance goes up at most 10% after a week you actually ride.',
     };
   }
@@ -181,26 +241,29 @@ export function buildSession(p: Profile, s: SessionInput): Session {
         ],
         why: 'Walking keeps you moving safely until a doctor clears you to run.',
       };
-    let index = Math.min(RUN_STAGES.length - 1, startStage(p) + steps, limit);
+    let index = Math.min(lastStage(p), startStage(p) + (regular(p)?.runMinutes && n > 0 ? 0 : steps), limit);
     if (less) index = Math.max(0, index - 2);
     while (index > 0 && stageMinutes(index) > p.minutesPerSession) index--;
     const stage = RUN_STAGES[index];
     const same = stage.runs.every((r) => r === stage.runs[0]);
+    const nonstop = stage.runs.length === 1;
     return {
       ...base,
-      title: 'Run and walk',
+      title: nonstop ? (n === 0 ? 'Long run' : 'Easy run') : 'Run and walk',
       minutes: Math.round(stageMinutes(index)),
       stage: index,
       heartRate,
       steps: [
         { title: 'Walk, 5 min', note: 'Brisk but relaxed' },
-        same
+        nonstop
+          ? { title: `Run ${stage.runs[0]} min`, note: pace }
+          : same
           ? { title: `Run ${stage.runs[0]} min, walk ${stage.walk} min`, note: `Repeat ${stage.runs.length} times` }
           : { title: `Run ${stage.runs.join(', ')} min`, note: `Walk ${stage.walk} min after each` },
         { title: 'Walk, 5 min', note: 'Let your breathing settle' },
         { title: 'Check in', note: 'Any pain? Record it on Today' },
       ],
-      why: s.easeBack ? EASE_WHY[s.easeBack] : 'Walking breaks let your shins and tendons adapt before longer running.',
+      why: s.easeBack ? EASE_WHY[s.easeBack] : nonstop ? 'Easy running builds endurance. It grows about 10% at most after a week you complete.' : 'Walking breaks let your shins and tendons adapt before longer running.',
     };
   }
 
@@ -209,7 +272,7 @@ export function buildSession(p: Profile, s: SessionInput): Session {
   const moves = MOVES[p.equipment];
   return {
     ...base,
-    title: lighter ? 'Full body, lighter week' : 'Full body, beginner',
+    title: lighter ? 'Full body, lighter week' : p.experience === 'regular' ? 'Full body' : 'Full body, beginner',
     minutes: Math.min(p.minutesPerSession, sets === 3 ? 35 : 25),
     steps: moves.map((m) => ({
       moveId: m.id,

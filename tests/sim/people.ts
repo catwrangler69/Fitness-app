@@ -40,9 +40,16 @@ const ALLERGENS: Allergen[] = ['dairy', 'eggs', 'peanuts', 'treeNuts', 'gluten',
 export function makePerson(id: number, startDate: string): Person {
   const r = random(id * 7919 + 17);
   const sports = SPORT_SETS[id % SPORT_SETS.length];
-  const goals: Goal[] = ['loseWeight'];
-  if (sports.includes('cycling')) goals.push('ride20');
-  if (sports.includes('running')) goals.push('run5k');
+  const experience = r.pick(['new', 'some', 'regular'] as const);
+  const goals: Goal[] = ['loseWeight', 'fitness'];
+  if (sports.includes('cycling')) goals.push(...({ new: ['ride20'], some: ['ride20', 'ride50'], regular: ['ride50'] } as const)[experience]);
+  if (sports.includes('running')) goals.push(...({ new: ['run5k'], some: ['run5k', 'run10k'], regular: ['run10k'] } as const)[experience]);
+  const rideMiles = r.pick([8, 15, 20, 30, 45]);
+  const rideMinutes = Math.round((rideMiles / r.pick([11, 13, 15, 17])) * 60);
+  const current = {
+    ...(sports.includes('cycling') && { rideMiles, mph: rideMiles / (rideMinutes / 60), ridesPerWeek: r.int(1, 7) }),
+    ...(sports.includes('running') && { runMinutes: r.pick([20, 30, 45, 60]), runsPerWeek: r.int(1, 6) }),
+  };
   if (sports.includes('lifting')) goals.push('stronger');
   const sex = id % 2 ? 'female' : 'male';
   const dayCount = r.int(1, 7);
@@ -62,8 +69,8 @@ export function makePerson(id: number, startDate: string): Person {
     logsFood: r.pick([0.4, 0.8, 1]),
     painChance: r.pick([0, 0, 0.01, 0.04]),
     profile: {
-      sports, goal, targetDate: null, experience: r.pick(['new', 'new', 'some']), days,
-      minutesPerSession: r.pick([30, 45, 60, 90, 120]), equipment: r.pick(['gym', 'dumbbells', 'bodyweight']),
+      sports, goal, targetDate: null, experience, current: experience === 'regular' ? current : undefined, days,
+      minutesPerSession: r.pick([30, 45, 60, 90, 120, 180]), equipment: r.pick(['gym', 'dumbbells', 'bodyweight']),
       units: r.pick(['imperial', 'imperial', 'metric']), heightCm,
       weightKg: Math.max(38, Math.round(bmi * (heightCm / 100) ** 2)), age: r.int(18, 78), sex,
       activity: r.pick(['sitting', 'sitting', 'onFeet', 'physical']),

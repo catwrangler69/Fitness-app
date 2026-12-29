@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { restingEnergy, workoutCalories, type WorkoutEffort } from '../src/engine/burn';
 import { addDays, daysBetween, toISO, weekStart, weekday } from '../src/engine/dates';
 import { dayView } from '../src/engine/day';
+import { fitnessScore } from '../src/engine/fitness';
 import { allowedIdea, suggestMeals, total } from '../src/engine/food';
 import { dayTargets } from '../src/engine/nutrition';
 import { MAX_DEFICIT, calorieDeficit, clearance, lossBlockedReason } from '../src/engine/safety';
@@ -621,5 +622,54 @@ describe('first week', () => {
     r.results[first.id] = { status: 'done', sport: 'cycling', date: first.date, minutes: 35, miles: 6.5 };
     const next = weekPlan(p, r, '2026-12-30', '2026-12-30').find((s) => s.status === 'planned')!;
     expect(next.miles).toBeLessThanOrEqual(7);
+  });
+});
+
+describe('people who already train', () => {
+  /** Rides 20 miles in 80 minutes, every day. */
+  const avid: Profile = {
+    ...rider, sports: ['cycling'], goal: 'fitness', trimWeight: false, experience: 'regular',
+    current: { rideMiles: 20, mph: 15, ridesPerWeek: 7 }, days: [0, 1, 2, 3, 4, 5, 6], minutesPerSession: 180, startDate: '2026-12-28',
+  };
+  it('starts from their usual riding, with one long ride, one tempo ride and a rest day', () => {
+    const plan = weekPlan(avid, empty(), '2026-12-28', '2026-12-28');
+    expect(plan).toHaveLength(6);
+    expect(plan.every((s) => s.miles === 20 && s.minutes === 80)).toBe(true);
+    expect(plan.filter((s) => s.title === 'Tempo ride')).toHaveLength(1);
+    expect(plan.at(-1)!.title).toBe('Long ride');
+    expect(weekday(plan.at(-1)!.date)).toBeGreaterThanOrEqual(5);
+  });
+  it('grows the long ride at most 10% a week, the others more slowly, and raises the fitness score', () => {
+    const r = empty();
+    const longs: number[] = [];
+    for (let d = 0; d < 84; d++) {
+      const today = addDays('2026-12-28', d);
+      const s = weekPlan(avid, r, today, today).find((x) => x.date === today && x.status === 'planned');
+      if (!s) continue;
+      if (s.title === 'Long ride') longs.push(s.miles!);
+      else if (!s.lighterWeek && longs.length) expect(s.miles).toBeLessThanOrEqual(longs.at(-1)! * 1.1 + 0.01);
+      r.results[s.id] = { status: 'done', sport: 'cycling', date: today, minutes: s.minutes, miles: s.miles, hard: s.hard };
+    }
+    const week = (n: number) => Object.values(r.results).filter((x) => x.date >= addDays('2026-12-28', n * 7) && x.date < addDays('2026-12-28', n * 7 + 7)).reduce((a, x) => a + x.miles!, 0);
+    const build = [0, 1, 2, 4, 5, 6, 8, 9, 10].map(week);
+    for (let i = 1; i < build.length; i++) expect(build[i]).toBeLessThanOrEqual(build[i - 1] * 1.1 + 0.01);
+    for (let i = 1; i < longs.length; i++) expect(longs[i]).toBeLessThanOrEqual(longs[i - 1] * 1.1 + 0.01);
+    expect(longs.at(-1)!).toBeGreaterThan(30);
+    const score = (day: string) => fitnessScore(avid, Object.values(r.results), day);
+    expect(score('2027-03-21')).toBeGreaterThan(score('2026-12-28'));
+    expect(score('2027-05-01')).toBeLessThan(score('2027-03-21'));
+  });
+  it('stays easy until a doctor clears a flagged health answer', () => {
+    const p = { ...avid, screening: { ...clear, heart: true } };
+    for (const s of weekPlan(p, empty(), '2026-12-28', '2026-12-28')) {
+      expect(s.miles).toBeLessThanOrEqual(10);
+      expect(s.hard).toBeUndefined();
+    }
+  });
+  it('gives regular runners continuous runs at their usual length', () => {
+    const p = { ...avid, sports: ['running' as Sport], goal: 'run10k' as const, current: { runMinutes: 45, runsPerWeek: 3 }, days: [0, 2, 5] };
+    const plan = weekPlan(p, empty(), '2026-12-28', '2026-12-28');
+    expect(plan.map((s) => s.title)).toEqual(['Easy run', 'Easy run', 'Long run']);
+    expect(plan[0].steps[1].title).toBe('Run 44 min');
   });
 });

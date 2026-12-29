@@ -19,6 +19,7 @@ export function restingEnergy(kg: number, cm: number, age: number, sex: Sex): nu
 export interface WorkoutEffort {
   sport: Sport;
   minutes: number;
+  miles?: number;
   avgWatts?: number;
   avgHr?: number;
 }
@@ -44,7 +45,10 @@ export function workoutCalories(w: WorkoutEffort, kg: number, age: number, sex: 
         : (-20.4022 + 0.4472 * hr - 0.1263 * kg + 0.074 * age) / 4.184;
     gross = Math.max(MIN_READING_MET * restingShare, perMinute * w.minutes);
   } else {
-    gross = MET[w.sport] * restingShare;
+    // The Compendium lists 8.0 for 12-13.9 mph and more above that. Faster rides stay at 8, because group
+    // riding and downhills make speed overstate effort. Power or heart rate gives a better number.
+    const fast = w.sport === 'cycling' && !!w.miles && w.miles / (w.minutes / 60) >= 12;
+    gross = (fast ? 8 : MET[w.sport]) * restingShare;
   }
   return Math.max(0, Math.round(Math.min(gross, MAX_READING_MET * restingShare) - restingShare));
 }

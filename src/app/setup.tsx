@@ -4,17 +4,21 @@ import { useState } from 'react';
 import { View } from 'react-native';
 import { addDays, daysBetween } from '../engine/dates';
 import { DISCLAIMER, MIN_AGE, lossBlockedReason } from '../engine/safety';
-import { EASY_MPH } from '../engine/training';
+import { EASY_MPH, RIDE_GOAL } from '../engine/training';
 import type { Activity, Allergen, Diet, Equipment, Goal, PainArea, Profile, Screening, Sex, Sport } from '../engine/types';
-import { CM_PER_INCH, readWeight, showWeight, weightUnit } from '../engine/units';
+import { CM_PER_INCH, distanceUnit, readDistance, readWeight, showDistance, showWeight, weightUnit } from '../engine/units';
 import { currentWeight } from '../store/state';
 import { useStore, useToday } from '../store/store';
 import { Button, Choice, Choices, Field, Screen, T, toNumber } from '../ui/components';
 import { colors } from '../ui/theme';
 
 const SPORTS: [Sport, string][] = [['cycling', 'Cycling'], ['lifting', 'Weightlifting'], ['running', 'Running']];
-const GOALS: [Goal, string, Sport | null][] = [
-  ['ride20', 'First 20-mile ride', 'cycling'], ['run5k', 'First 5K run', 'running'],
+type Experience = Profile['experience'];
+/** Goal, label, the sport it needs, and who sees it. First-time goals are not offered to people who already train. */
+const GOALS: [Goal, string, Sport | null, Experience[]?][] = [
+  ['fitness', 'Build my fitness', null],
+  ['ride20', 'First 20-mile ride', 'cycling', ['new', 'some']], ['ride50', 'Ride 50 miles', 'cycling', ['some', 'regular']],
+  ['run5k', 'First 5K run', 'running', ['new', 'some']], ['run10k', 'Run a 10K', 'running', ['some', 'regular']],
   ['stronger', 'Get stronger', 'lifting'], ['loseWeight', 'Lose some weight', null],
 ];
 const ALLERGENS: [Allergen, string][] = [
@@ -31,6 +35,7 @@ const QUESTIONS: [keyof Screening, string][] = [
   ['pregnant', 'Are you pregnant or breastfeeding?'],
   ['eatingConcern', 'Have you had an eating disorder, or do you often worry about your eating?'],
 ];
+const UNIT_OPTIONS = [['imperial', 'lb and miles'], ['metric', 'kg and km']] as const;
 const toggle = <V,>(list: V[], v: V) => (list.includes(v) ? list.filter((x) => x !== v) : [...list, v]);
 
 export default function Setup() {
@@ -46,7 +51,14 @@ export default function Setup() {
   const [weeks, setWeeks] = useState<number>(old?.targetDate ? -1 : 0);
   const [days, setDays] = useState<number[]>(old?.days ?? []);
   const [minutes, setMinutes] = useState(old?.minutesPerSession ?? 60);
-  const [experience, setExperience] = useState<Profile['experience']>(old?.experience ?? 'new');
+  const [experience, setExperience] = useState<Experience | null>(old?.experience ?? null);
+  const usual = old?.current;
+  const text = (n: number | undefined) => (n === undefined ? '' : String(n));
+  const [rideDistance, setRideDistance] = useState(usual?.rideMiles ? text(showDistance(usual.rideMiles, units0)) : '');
+  const [rideTime, setRideTime] = useState(usual?.rideMiles && usual.mph ? text(Math.round((usual.rideMiles / usual.mph) * 60)) : '');
+  const [rides, setRides] = useState<number | null>(usual?.ridesPerWeek ?? null);
+  const [runTime, setRunTime] = useState(text(usual?.runMinutes));
+  const [runs, setRuns] = useState<number | null>(usual?.runsPerWeek ?? null);
   const [equipment, setEquipment] = useState<Equipment>(old?.equipment ?? 'dumbbells');
   const [units, setUnits] = useState<Profile['units']>(units0);
   const [feet, setFeet] = useState(inches0 ? String(Math.floor(inches0 / 12)) : '');
@@ -84,12 +96,32 @@ export default function Setup() {
   const questions = QUESTIONS.filter(([k]) => k !== 'pregnant' || sex === 'female');
   const screened = questions.every(([k]) => answers[k] !== undefined) && injury !== null;
 
+  const allowedGoals = (s: Sport[], e: Experience | null) => GOALS.filter(([, , sport, who]) => (!sport || s.includes(sport)) && (!who || (e !== null && who.includes(e))));
+  const keepGoal = (s: Sport[], e: Experience | null) => { if (!allowedGoals(s, e).some(([g]) => g === goal)) setGoal(null); };
+  const askRide = experience === 'regular' && sports.includes('cycling');
+  const askRun = experience === 'regular' && sports.includes('running');
+  const usualDistance = toNumber(rideDistance);
+  const usualMiles = usualDistance === null ? null : usual?.rideMiles && usualDistance === showDistance(usual.rideMiles, units) ? usual.rideMiles : readDistance(usualDistance, units);
+  const usualMinutes = toNumber(rideTime);
+  const usualMph = usualMiles && usualMinutes ? usualMiles / (usualMinutes / 60) : null;
+  const usualRun = toNumber(runTime);
+  const pace = askRide && usualMph ? usualMph : EASY_MPH;
+  const rideTarget = RIDE_GOAL[goal ?? 'fitness'];
+
   const wantsLoss = trim || goal === 'loseWeight';
 
   /** What still has to be filled in on this step, or null when it is complete. */
   const missing = [
-    !sports.length ? 'Pick at least one sport to continue.' : goal === null ? 'Pick your first goal to continue.' : null,
-    !days.length ? 'Pick at least one day to continue.' : null,
+    !sports.length ? 'Pick at least one sport to continue.' : experience === null ? 'Choose how much you train now to continue.' : goal === null ? 'Pick a goal to continue.' : null,
+    !days.length
+      ? 'Pick at least one day to continue.'
+      : askRide && (!usualMiles || usualMiles < 3 || usualMiles > 100 || !usualMph || usualMph < 5 || usualMph > 25)
+        ? units === 'metric' ? 'Enter your usual ride: 5 to 160 km, at a speed between 8 and 40 km/h.' : 'Enter your usual ride: 3 to 100 miles, at a speed between 5 and 25 mph.'
+        : askRide && rides === null
+          ? 'Choose how many rides a week you do now.'
+          : askRun && (!usualRun || usualRun < 5 || usualRun > 180)
+            ? 'Enter your usual run, between 5 and 180 minutes.'
+            : askRun && runs === null ? 'Choose how many runs a week you do now.' : null,
     !heightOk
       ? units === 'metric' ? 'Enter your height, between 120 and 230 cm.' : 'Enter your height, between 4 and 7½ feet, with inches from 0 to 11.'
       : !weightOk
@@ -104,12 +136,33 @@ export default function Setup() {
     QUESTIONS.map(([k]) => [k, questions.some(([q]) => q === k) && !!answers[k]]),
   ) as unknown as Screening;
 
+  const changeUnits = (u: Profile['units']) => {
+    if (u === units) return;
+    if (usualMiles !== null) setRideDistance(String(showDistance(usualMiles, u)));
+    if (weightKg !== null) {
+      setExactKg(weightKg);
+      setWeight(String(showWeight(weightKg, u)));
+    }
+    if (heightCm !== null) {
+      setExactCm(heightCm);
+      const total = Math.round(heightCm / CM_PER_INCH);
+      setFeet(String(Math.floor(total / 12)));
+      setInches(String(total % 12));
+      setCm(String(Math.round(heightCm)));
+    }
+    setUnits(u);
+  };
+
   const finish = () => {
     // A new "yes" answer needs a new clearance.
     const newFlag = QUESTIONS.some(([k]) => screening[k] && !old?.screening[k]);
     const targetDate = weeks === -1 ? (old?.targetDate ?? null) : weeks ? addDays(today, weeks * 7) : null;
     const profile: Profile = {
-      sports, goal: goal!, targetDate, experience, days: [...days].sort(), minutesPerSession: minutes, equipment, units,
+      sports, goal: goal!, targetDate, experience: experience!,
+      current: experience === 'regular'
+        ? { ...(askRide && { rideMiles: usualMiles!, mph: usualMph!, ridesPerWeek: rides! }), ...(askRun && { runMinutes: usualRun!, runsPerWeek: runs! }) }
+        : undefined,
+      days: [...days].sort(), minutesPerSession: minutes, equipment, units,
       heightCm: heightCm!, weightKg: weightKg!, age: Math.floor(years!), sex: sex!, activity,
       trimWeight: wantsLoss, diet, allergies, screening,
       doctorCleared: !newFlag && (old?.doctorCleared ?? false),
@@ -148,13 +201,16 @@ export default function Setup() {
                 onPress={() => {
                   const next = toggle(sports, v);
                   setSports(next);
-                  if (GOALS.some(([g, , s]) => g === goal && s && !next.includes(s))) setGoal(null);
+                  keepGoal(next, experience);
                 }} />
             ))}
           </View>
-          {heading('Your first goal')}
+          {heading('How much do you train now?')}
+          <Choices dark value={experience} onChange={(e) => { setExperience(e); keepGoal(sports, e); }}
+            options={[['new', 'Just starting'], ['some', 'Now and then'], ['regular', 'Every week']]} />
+          {heading('Your goal')}
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10 }}>
-            {GOALS.filter(([, , s]) => !s || sports.includes(s)).map(([v, label]) => (
+            {allowedGoals(sports, experience).map(([v, label]) => (
               <Choice key={v} dark label={label} selected={goal === v} onPress={() => setGoal(v)} style={{ flexBasis: '45%', flexGrow: 1, minHeight: 64 }} />
             ))}
           </View>
@@ -169,19 +225,46 @@ export default function Setup() {
 
       {step === 2 && (
         <>
-          <T size={32} weight="display" tone="light">When can you train?</T>
+          {(askRide || askRun) && (
+            <>
+              <T size={32} weight="display" tone="light">What you do now</T>
+              <T tone="lightMuted">Your plan starts from here, not from zero.</T>
+              <Choices dark value={units} options={UNIT_OPTIONS} onChange={changeUnits} />
+              {askRide && (
+                <>
+                  <View style={{ flexDirection: 'row', gap: 8 }}>
+                    <Field dark label={`Usual ride, ${distanceUnit(units)}`} value={rideDistance} onChangeText={setRideDistance} keyboardType="decimal-pad" />
+                    <Field dark label="Ride time, minutes" value={rideTime} onChangeText={setRideTime} keyboardType="number-pad" />
+                  </View>
+                  <T tone="lightMuted">Rides a week</T>
+                  <Choices dark value={rides} onChange={setRides} options={[1, 2, 3, 4, 5, 6, 7].map((n) => [n, String(n)] as const)} />
+                </>
+              )}
+              {askRun && (
+                <>
+                  <View style={{ flexDirection: 'row' }}>
+                    <Field dark label="Usual run, minutes" value={runTime} onChangeText={setRunTime} keyboardType="number-pad" />
+                  </View>
+                  <T tone="lightMuted">Runs a week</T>
+                  <Choices dark value={runs} onChange={setRuns} options={[1, 2, 3, 4, 5, 6, 7].map((n) => [n, String(n)] as const)} />
+                </>
+              )}
+            </>
+          )}
+          <T size={askRide || askRun ? 20 : 32} weight="display" tone="light">When can you train?</T>
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
             {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((label, d) => (
               <Choice key={label} dark label={label} selected={days.includes(d)} onPress={() => setDays(toggle(days, d))} style={{ flexBasis: '22%', flexGrow: 1 }} />
             ))}
           </View>
           {heading('Longest you can spend')}
-          <Choices dark value={minutes} onChange={setMinutes} options={[[30, '30 min'], [45, '45 min'], [60, '60 min'], [90, '90 min'], [120, '2 hours']]} />
-          {goal === 'ride20' && minutes < 120 && (
-            <T tone="lime">A 20-mile ride takes a beginner about 1 hour 50 minutes. With this limit your rides stop at about {Math.floor((minutes / 60) * EASY_MPH)} miles. Pick 2 hours to reach the goal; early rides stay short.</T>
+          <Choices dark value={minutes} onChange={setMinutes} options={[[30, '30 min'], [45, '45 min'], [60, '60 min'], [90, '90 min'], [120, '2 hours'], [180, '3 hours'], [240, '4 hours']]} />
+          {rideTarget !== undefined && (minutes / 60) * pace < rideTarget && (
+            <T tone="lime">{`${showDistance(rideTarget, units)} ${distanceUnit(units)} takes about ${Math.round((rideTarget / pace) * 10) / 10} hours at your pace. With this limit your rides stop at about ${Math.floor(showDistance((minutes / 60) * pace, units))} ${distanceUnit(units)}. Pick a longer time to reach the goal; early rides stay shorter.`}</T>
           )}
-          {heading('Your experience')}
-          <Choices dark value={experience} onChange={setExperience} options={[['new', 'New to this'], ['some', 'Some experience']]} />
+          {askRide && minutes < (usualMinutes ?? 0) && (
+            <T tone="lime">This is shorter than your usual ride, so your rides will be cut to fit.</T>
+          )}
           {sports.includes('lifting') && (
             <>
               {heading('Lifting equipment')}
@@ -194,22 +277,7 @@ export default function Setup() {
       {step === 3 && (
         <>
           <T size={32} weight="display" tone="light">About you</T>
-          <Choices dark value={units} options={[['imperial', 'lb and miles'], ['metric', 'kg and km']]}
-            onChange={(u) => {
-              if (u === units) return;
-              if (weightKg !== null) {
-                setExactKg(weightKg);
-                setWeight(String(showWeight(weightKg, u)));
-              }
-              if (heightCm !== null) {
-                setExactCm(heightCm);
-                const total = Math.round(heightCm / CM_PER_INCH);
-                setFeet(String(Math.floor(total / 12)));
-                setInches(String(total % 12));
-                setCm(String(Math.round(heightCm)));
-              }
-              setUnits(u);
-            }} />
+          <Choices dark value={units} options={UNIT_OPTIONS} onChange={changeUnits} />
           <View style={{ flexDirection: 'row', gap: 8 }}>
             {units === 'imperial' ? (
               <>

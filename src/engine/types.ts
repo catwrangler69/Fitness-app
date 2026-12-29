@@ -1,5 +1,5 @@
 export type Sport = 'cycling' | 'lifting' | 'running';
-export type Goal = 'ride20' | 'run5k' | 'stronger' | 'loseWeight';
+export type Goal = 'fitness' | 'ride20' | 'ride50' | 'run5k' | 'run10k' | 'stronger' | 'loseWeight';
 export type Sex = 'female' | 'male';
 export type Activity = 'sitting' | 'onFeet' | 'physical';
 export type Equipment = 'gym' | 'dumbbells' | 'bodyweight';
@@ -24,7 +24,9 @@ export interface Profile {
   goal: Goal;
   /** Date the user wants to reach the goal, or null. */
   targetDate: string | null;
-  experience: 'new' | 'some';
+  /** regular: already trains every week, so the plan starts from `current`. */
+  experience: 'new' | 'some' | 'regular';
+  current?: { rideMiles?: number; mph?: number; ridesPerWeek?: number; runMinutes?: number; runsPerWeek?: number };
   /** Weekdays available, 0 = Monday. */
   days: number[];
   minutesPerSession: number;
@@ -63,6 +65,8 @@ export interface Session {
   heartRate?: [number, number];
   /** Running only: index in RUN_STAGES. */
   stage?: number;
+  /** Has harder parts, so it is not talking pace throughout. */
+  hard?: boolean;
   steps: { title: string; note: string; moveId?: string }[];
   why: string;
   lighterWeek: boolean;
@@ -83,6 +87,7 @@ export interface SessionResult {
   miles?: number;
   /** Running only: the stage of the session that was done, copied from the session. */
   stage?: number;
+  hard?: boolean;
   avgHr?: number;
   avgWatts?: number;
   lifts?: LiftResult[];
